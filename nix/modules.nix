@@ -10,7 +10,9 @@ let
     { pkgs, ... }:
     {
       imports = [ ../modules/nixos.nix ];
-      services.play-by-play.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.play-by-play;
+      services.play-by-play.package =
+        lib.mkDefault
+          self.packages.${pkgs.stdenv.hostPlatform.system}.play-by-play;
     };
 in
 {
