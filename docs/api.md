@@ -32,6 +32,25 @@ server-sent events. Ask `/changes` then.
 Everything else about a book (files, chapters, contents) is at `GET /books/{id}`.
 Fetch it again when the book's `seq` goes up.
 
+## Browsing
+
+An app that doesn't keep a copy can ask for the library already grouped:
+
+- `GET /series`: each series with its books in reading order, how far the reader is in
+  each, how many they finished, and the `next` one.
+- `GET /authors` and `GET /narrators`: people by last name, with their books.
+- `GET /genres`: genres, with how many books are in each.
+- `GET /books`: a flat list, with filters that go together, such as
+  `/books?author=Terry Pratchett&status=unread`. There's `q`, `author`, `narrator`,
+  `series`, `genre` and `status` (`unread`, `reading` or `finished`). `sort` is
+  `title`, `added` or `read`.
+
+Names match whatever their case, punctuation and order: "J.R.R. Tolkien" is "Tolkien,
+J. R. R.". Initials and full names stay apart, as "J. Smith" could be anyone. An admin
+can correct a name with `PATCH /books/{id}`.
+
+Groups hold what `/books` does, so refresh them when `/events` says something changed.
+
 ## Playing and reading
 
 - An audiobook is one timeline, whatever its files. Each file has the `start` it has

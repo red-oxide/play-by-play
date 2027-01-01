@@ -16,6 +16,8 @@ All notable changes to Play by Play. The format follows
 - `pbpd`, which finds audiobooks and ebooks, serves them to paired devices,
   and keeps each reader's place.
 - One place in both formats, matched by chapters, and by hand where that's off.
+- Books by series in reading order, by author, narrator and genre, and filtered by
+  those and by what's unread.
 - `pbp`, to approve devices, look books up, and merge or split them.
 - `pbp organize`, for a folder per book with both formats in it, and
   `--undo`.

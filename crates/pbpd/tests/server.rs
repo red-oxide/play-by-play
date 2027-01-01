@@ -216,6 +216,59 @@ async fn a_reader_goes_from_audio_to_text_and_back() {
 }
 
 #[tokio::test]
+async fn books_are_grouped_and_filtered() {
+    let server = Server::new().await;
+    let (dracula, emma) = (server.id("dracula").await, server.id("emma").await);
+    for (id, number) in [(&dracula, "10"), (&emma, "2")] {
+        let series =
+            json!({"series": [{"name": "Classics", "number": number}], "genres": ["Novel"]});
+        server.ok("PATCH", &format!("/books/{id}"), series).await;
+    }
+    let done = json!({"text": {"total": 1.0}});
+    server
+        .ok("PUT", &format!("/books/{emma}/progress"), done)
+        .await;
+
+    let series = server.get("/series").await;
+    assert_eq!(series[0]["books"][0]["book"]["id"], json!(emma));
+    assert_eq!(series[0]["books"][0]["status"], "finished");
+    assert_eq!(series[0]["next"], json!(dracula));
+    // Progress is one's own.
+    let (_, hers) = server
+        .ask(&server.anna, "GET", "/series", Value::Null)
+        .await;
+    assert_eq!(
+        (&hers[0]["finished"], &hers[0]["next"]),
+        (&json!(0), &json!(emma))
+    );
+
+    let authors = server.get("/authors").await;
+    assert_eq!(authors[0]["sort_name"], "Austen, Jane");
+    assert_eq!(authors[1]["books"][0]["id"], json!(dracula));
+    assert_eq!(server.get("/narrators").await, json!([]));
+    assert_eq!(
+        server.get("/genres").await,
+        json!([{"name": "Novel", "books": 2}])
+    );
+
+    for (query, id) in [
+        ("author=stoker,%20bram", &dracula),
+        ("status=unread&genre=novel", &dracula),
+        ("status=finished&series=classics", &emma),
+    ] {
+        let found = server.get(&format!("/books?{query}")).await;
+        assert_eq!(found.as_array().unwrap().len(), 1, "{query}");
+        assert_eq!(found[0]["id"], json!(id), "{query}");
+    }
+    assert_eq!(server.get("/books?sort=read").await[0]["id"], json!(emma));
+    let (status, answer) = server
+        .ask(&server.chris, "GET", "/books?sort=size", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(answer["error"].is_string());
+}
+
+#[tokio::test]
 async fn files_are_streamed_in_parts() {
     let server = Server::new().await;
     let id = server.id("dracula").await;

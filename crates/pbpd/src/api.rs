@@ -9,9 +9,10 @@ use axum::{
     Extension, Json, Router,
     body::Bytes,
     extract::{
-        DefaultBodyLimit, FromRequest, Path, Query, Request, State, rejection::JsonRejection,
+        DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State,
+        rejection::JsonRejection,
     },
-    http::{HeaderMap, Method, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response, Sse, sse},
 };
@@ -25,6 +26,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
     app::App,
+    browse::{self, Filter, Statuses},
     db::{Answer, Refusal},
     lookup::LARGEST_COVER,
     model::*,
@@ -89,6 +91,20 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Body<T> {
             Err(e @ JsonRejection::JsonDataError(_)) => {
                 Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, e.body_text()))
             }
+            Err(e) => Err(Error::new(e.status(), e.body_text())),
+        }
+    }
+}
+
+/// `Query` whose errors look like the others.
+struct Params<T>(T);
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequestParts<S> for Params<T> {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
+        match Query::from_request_parts(parts, state).await {
+            Ok(Query(query)) => Ok(Params(query)),
             Err(e) => Err(Error::new(e.status(), e.body_text())),
         }
     }
@@ -342,38 +358,55 @@ async fn scan(State(app): Shared, Extension(user): Extension<User>) -> Result<St
     Ok(StatusCode::ACCEPTED)
 }
 
-#[derive(Deserialize, IntoParams)]
-struct BooksQuery {
-    /// Words that all have to be in the title, subtitle, series, or a name.
-    q: Option<String>,
-}
-
-/// Every book, by title.
-#[utoipa::path(get, path = "/books", tag = "books", params(BooksQuery),
-    responses((status = 200, body = [BookSummary])))]
+/// Your books, filtered and sorted.
+#[utoipa::path(get, path = "/books", tag = "books", params(Filter),
+    responses((status = 200, body = [BookSummary]), (status = 400, body = ErrorBody)))]
 async fn books(
     State(app): Shared,
-    Query(query): Query<BooksQuery>,
+    Extension(user): Extension<User>,
+    Params(filter): Params<Filter>,
 ) -> Result<Json<Vec<BookSummary>>> {
-    let mut books = app.db().books()?;
-    if let Some(q) = query.q {
-        let words: Vec<String> = q
-            .to_lowercase()
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
-        books.retain(|b| {
-            let series = b.series.iter().map(|s| &s.name);
-            let all = [&b.title].into_iter().chain(&b.subtitle).chain(&b.authors);
-            let all: Vec<String> = all
-                .chain(&b.narrators)
-                .chain(series)
-                .map(|t| t.to_lowercase())
-                .collect();
-            words.iter().all(|w| all.iter().any(|t| t.contains(w)))
-        });
-    }
-    Ok(Json(books))
+    let (books, statuses) = library(&app, &user)?;
+    Ok(Json(browse::filter(books, &filter, &statuses)))
+}
+
+/// Every book by title, and how far someone is in them.
+fn library(app: &App, user: &User) -> Result<(Vec<BookSummary>, Statuses)> {
+    let db = app.db();
+    Ok((db.books()?, db.statuses(&user.name)?))
+}
+
+/// Every series, with its books in reading order and how far you are. A book in
+/// several series is in each.
+#[utoipa::path(get, path = "/series", tag = "books", responses((status = 200, body = [SeriesGroup])))]
+async fn series(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+) -> Result<Json<Vec<SeriesGroup>>> {
+    let (books, statuses) = library(&app, &user)?;
+    Ok(Json(browse::series(&books, &statuses)))
+}
+
+/// Every author by last name, with their books. Spellings of a name that differ in
+/// case, punctuation or order are one person.
+#[utoipa::path(get, path = "/authors", tag = "books", responses((status = 200, body = [Person])))]
+async fn authors(State(app): Shared) -> Result<Json<Vec<Person>>> {
+    let books = app.db().books()?;
+    Ok(Json(browse::people(&books, |b| &b.authors)))
+}
+
+/// Every narrator, like the authors.
+#[utoipa::path(get, path = "/narrators", tag = "books", responses((status = 200, body = [Person])))]
+async fn narrators(State(app): Shared) -> Result<Json<Vec<Person>>> {
+    let books = app.db().books()?;
+    Ok(Json(browse::people(&books, |b| &b.narrators)))
+}
+
+/// Every genre, and how many books are in it.
+#[utoipa::path(get, path = "/genres", tag = "books", responses((status = 200, body = [Genre])))]
+async fn genres(State(app): Shared) -> Result<Json<Vec<Genre>>> {
+    let books = app.db().books()?;
+    Ok(Json(browse::genres(&books)))
 }
 
 /// A book, with its files, chapters, contents and your progress.
@@ -454,7 +487,7 @@ struct CoverQuery {
 async fn cover(
     State(app): Shared,
     Path(id): Path<String>,
-    Query(query): Query<CoverQuery>,
+    Params(query): Params<CoverQuery>,
 ) -> Result<Response> {
     let (at, version) = app.db().cover(&id)?.ok_or_else(Error::not_found)?;
     let read = move || app.covers.read(&at, &version, query.width);
@@ -597,7 +630,7 @@ async fn matches(
     State(app): Shared,
     Extension(user): Extension<User>,
     Path(id): Path<String>,
-    Query(query): Query<MatchesQuery>,
+    Params(query): Params<MatchesQuery>,
 ) -> Result<Json<Vec<Candidate>>> {
     admin(&user)?;
     let book = app.db().book(&id, "")?.ok_or_else(Error::not_found)?;
@@ -699,7 +732,7 @@ struct Converted {
 async fn place(
     State(app): Shared,
     Path(id): Path<String>,
-    Query(query): Query<PlaceQuery>,
+    Params(query): Params<PlaceQuery>,
 ) -> Result<Json<Converted>> {
     let text = (query.href.is_some() || query.total.is_some()).then_some(TextPlace {
         href: query.href,
@@ -806,7 +839,7 @@ struct ChangesQuery {
 async fn changes(
     State(app): Shared,
     Extension(user): Extension<User>,
-    Query(query): Query<ChangesQuery>,
+    Params(query): Params<ChangesQuery>,
 ) -> Result<Json<Changes>> {
     Ok(Json(app.db().changes(&user.name, query.since)?))
 }
@@ -845,6 +878,10 @@ fn user_routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(status))
         .routes(routes!(scan))
         .routes(routes!(books))
+        .routes(routes!(series))
+        .routes(routes!(authors))
+        .routes(routes!(narrators))
+        .routes(routes!(genres))
         .routes(routes!(book, edit))
         .routes(routes!(set_chapters, reset_chapters))
         .routes(routes!(merge))

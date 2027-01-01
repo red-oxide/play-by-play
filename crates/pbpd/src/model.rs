@@ -89,6 +89,7 @@ pub struct BookSummary {
     pub authors: Vec<String>,
     pub narrators: Vec<String>,
     pub series: Vec<Series>,
+    pub genres: Vec<String>,
     pub year: Option<i32>,
     /// Seconds of audio; null without an audiobook.
     pub duration: Option<f64>,
@@ -100,6 +101,56 @@ pub struct BookSummary {
     pub added: Timestamp,
     /// Goes up with every change; see `/changes`.
     pub seq: i64,
+}
+
+/// How far a reader is in a book.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadingStatus {
+    /// Never started, or its progress was deleted.
+    Unread,
+    Reading,
+    Finished,
+}
+
+/// Books that belong together, in reading order.
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct SeriesGroup {
+    pub name: String,
+    /// Everyone who wrote one of its books.
+    pub authors: Vec<String>,
+    pub books: Vec<SeriesBook>,
+    /// How many of them you finished.
+    pub finished: usize,
+    /// The book to go on with: the one you're in, or else the next unread one. Null
+    /// once you finished them all.
+    pub next: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct SeriesBook {
+    /// Its number in this series.
+    pub number: Option<String>,
+    /// How far you are in it.
+    pub status: ReadingStatus,
+    pub book: BookSummary,
+}
+
+/// An author or narrator, with their books by title.
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct Person {
+    /// As most of their books spell it.
+    pub name: String,
+    /// Last name first, which they're sorted by.
+    pub sort_name: String,
+    pub books: Vec<BookSummary>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct Genre {
+    pub name: String,
+    /// How many books are in it.
+    pub books: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]

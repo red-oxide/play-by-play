@@ -18,11 +18,12 @@ use uuid::Uuid;
 use crate::{
     align::Alignment,
     audio,
+    browse::Statuses,
     details::Edits,
     model::{
         Audio, AudioFile, Book, BookSummary, Changes, Chapter, Details, Device, Format, MatchedBy,
-        PastPlace, Place, Progress, ProgressResult, ProgressUpdate, Scanned, Text, TextHeading,
-        TextPlace,
+        PastPlace, Place, Progress, ProgressResult, ProgressUpdate, ReadingStatus, Scanned, Text,
+        TextHeading, TextPlace,
     },
     scan::OnShelf,
 };
@@ -278,6 +279,7 @@ fn summary(row: &Row) -> rusqlite::Result<BookSummary> {
         authors: details.authors,
         narrators: details.narrators,
         series: details.series,
+        genres: details.genres,
         year: details.year,
         duration: row.get("duration")?,
         text_type: row.get("type")?,
@@ -881,6 +883,22 @@ impl Db {
             Ok(view(&book, stored, &editions))
         })
         .collect()
+    }
+
+    /// How far someone is in each book they started.
+    pub fn statuses(&self, user: &str) -> Result<Statuses> {
+        let mut query = self.0.prepare(
+            "SELECT book, finished IS NOT NULL, at FROM progress WHERE user = ? AND NOT cleared",
+        )?;
+        let rows = query.query_map([user], |r| {
+            let status = if r.get(1)? {
+                ReadingStatus::Finished
+            } else {
+                ReadingStatus::Reading
+            };
+            Ok((r.get(0)?, (status, time(r.get(2)?))))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Takes a place from a device, unless the reader was elsewhere since.

@@ -117,7 +117,7 @@ fn title_key(title: &str) -> String {
     rest.unwrap_or(&words).to_owned()
 }
 
-fn letters(text: &str) -> String {
+pub fn letters(text: &str) -> String {
     let spaced: String = text
         .to_lowercase()
         .chars()
