@@ -1,0 +1,53 @@
+# SPDX-FileCopyrightText: 2027 Chris Palmer
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# cargo-deny (https://embarkstudios.github.io/cargo-deny/): run in CI by
+# .github/workflows/deny.yml, or locally with `cargo deny check`.
+
+[graph]
+all-features = true
+
+[licenses]
+# Licenses dependencies may use: only those in use today, all compatible
+# with AGPL-3.0.
+# Anything else fails CI until someone checks it and adds it here.
+allow = [
+  "Apache-2.0",
+  "BSD-3-Clause",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Zlib",
+]
+confidence-threshold = 0.9
+
+[licenses.private]
+# Our own crates are not published; their licenses are checked by REUSE.
+ignore = true
+
+[advisories]
+# Every RustSec advisory fails, including unmaintained and unsound crates
+# however deep in the tree (cargo-deny only reports unsound ones you depend
+# on directly unless told) and yanked versions, unless listed in `ignore`
+# with a reason. So this covers what `cargo audit` reports.
+ignore = [
+  # Only makes code while lofty is built, and lofty still needs it. Unmaintained, not
+  # known to be unsafe.
+  "RUSTSEC-2024-0436",
+]
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+
+[bans]
+multiple-versions = "warn"
+wildcards         = "deny"
+# Our own crates depend on each other by path.
+allow-wildcard-paths = true
+
+[sources]
+allow-registry   = ["https://github.com/rust-lang/crates.io-index"]
+unknown-git      = "deny"
+unknown-registry = "deny"

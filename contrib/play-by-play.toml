@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: 2027 Chris Palmer
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# An example configuration for pbpd. Only [libraries] is required.
+
+# It speaks plain HTTP, so put a reverse proxy with TLS in front of it.
+listen = "127.0.0.1:8490"
+
+# Seconds between looking for new books (60 to 86400).
+scan_interval = 900
+
+# Whether new devices can ask to pair.
+pairing = true
+
+# The Audible store to look audiobooks up in: us, ca, uk, au, fr, de, jp, it, in
+# or es.
+audible_region = "us"
+
+# The database and covers, resized covers, and the socket pbp uses.
+# systemd's directories when left out, or else the current one.
+# state_dir      = "/var/lib/play-by-play"
+# cache_dir      = "/var/cache/play-by-play"
+# control_socket = "/run/play-by-play/control.sock"
+
+# Folders with books, by name. Audiobooks and ebooks can share one.
+[libraries]
+books = "/srv/media/Books"
+
+# Who reads here. Admins can change books and approve devices from their own.
+[users.chris]
+admin = true
+
+[users.anna]

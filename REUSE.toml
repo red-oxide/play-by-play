@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: 2027 Chris Palmer
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Licensing for files that cannot carry a header. See https://reuse.software.
+# Everything is AGPL-3.0-only but tack's vendored resolver (.tack/default.nix),
+# which is EUPL-1.2.
+version = 1
+
+[[annotations]]
+SPDX-FileCopyrightText = "2027 Chris Palmer"
+SPDX-License-Identifier = "AGPL-3.0-only"
+path = [
+  ".tack/.gitignore",
+  ".tack/pins.lock.json",
+  "Cargo.lock",
+  "docs/openapi.json",
+]
+
+# tack's vendored resolver (`tack init` writes it; its header carries only the
+# license).
+[[annotations]]
+SPDX-FileCopyrightText  = "The tack contributors <https://github.com/manic-systems/tack>"
+SPDX-License-Identifier = "EUPL-1.2"
+path                    = ".tack/default.nix"
+precedence              = "aggregate"

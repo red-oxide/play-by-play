@@ -1,0 +1,994 @@
+// SPDX-FileCopyrightText: 2027 Chris Palmer
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The HTTP API. `docs/openapi.json` describes it, made from this.
+
+use std::{convert::Infallible, sync::Arc};
+
+use axum::{
+    Extension, Json, Router,
+    body::Bytes,
+    extract::{
+        DefaultBodyLimit, FromRequest, Path, Query, Request, State, rejection::JsonRejection,
+    },
+    http::{HeaderMap, Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response, Sse, sse},
+};
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio_stream::{Stream, StreamExt, wrappers::WatchStream};
+use tower_http::{compression::CompressionLayer, services::ServeFile};
+use tracing::error;
+use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+use crate::{
+    app::App,
+    db::{Answer, Refusal},
+    lookup::LARGEST_COVER,
+    model::*,
+    pairing::{self, Poll},
+};
+
+/// Who is asking.
+#[derive(Clone)]
+pub struct User {
+    pub name: String,
+    pub admin: bool,
+    pub device: String,
+}
+
+pub struct Error(StatusCode, String);
+
+impl Error {
+    fn new(status: StatusCode, problem: impl Into<String>) -> Error {
+        Error(status, problem.into())
+    }
+
+    fn not_found() -> Error {
+        Self::new(StatusCode::NOT_FOUND, "there's no such thing")
+    }
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        (self.0, Json(ErrorBody { error: self.1 })).into_response()
+    }
+}
+
+impl<E: Into<anyhow::Error>> From<E> for Error {
+    fn from(e: E) -> Error {
+        error!("{:#}", e.into());
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "something went wrong; the log says what",
+        )
+    }
+}
+
+type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Turns a refusal into the answer that says so.
+fn answer<T>(answer: Answer<T>) -> Result<T> {
+    answer?.map_err(|refusal| match refusal {
+        Refusal::NotFound => Error::not_found(),
+        Refusal::Invalid(problem) => Error::new(StatusCode::UNPROCESSABLE_ENTITY, problem),
+    })
+}
+
+/// `Json` whose errors look like the others.
+pub struct Body<T>(pub T);
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Body<T> {
+    type Rejection = Error;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self> {
+        match Json::from_request(request, state).await {
+            Ok(Json(body)) => Ok(Body(body)),
+            Err(e @ JsonRejection::JsonDataError(_)) => {
+                Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, e.body_text()))
+            }
+            Err(e) => Err(Error::new(e.status(), e.body_text())),
+        }
+    }
+}
+
+type Shared = State<Arc<App>>;
+
+/// The cookie media players can send the token in.
+const COOKIE: &str = "play_by_play_token";
+
+fn token(headers: &HeaderMap, method: &Method) -> Option<String> {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok()?.strip_prefix("Bearer "));
+    if let Some(token) = bearer {
+        return Some(token.trim().to_owned());
+    }
+    // Players that can't set a header can often set a cookie. Only for reading,
+    // so that no other site can have a browser change anything.
+    if method != Method::GET && method != Method::HEAD {
+        return None;
+    }
+    let cookies = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|h| h.to_str().ok());
+    let mut pairs = cookies
+        .flat_map(|c| c.split(';'))
+        .filter_map(|c| c.trim().split_once('='));
+    pairs
+        .find(|(name, _)| *name == COOKIE)
+        .map(|(_, token)| token.to_owned())
+}
+
+async fn authenticate(State(app): Shared, mut request: Request, next: Next) -> Response {
+    let refused = || {
+        let mut response =
+            Error::new(StatusCode::UNAUTHORIZED, "this needs a device's token").into_response();
+        let bearer = header::HeaderValue::from_static("Bearer");
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, bearer);
+        response
+    };
+    let Some(token) = token(request.headers(), request.method()) else {
+        return refused();
+    };
+    let device = app.db().device(&pairing::hash(&token), Timestamp::now());
+    let (name, device) = match device {
+        Ok(Some(found)) => found,
+        Ok(None) => return refused(),
+        Err(e) => return Error::from(e).into_response(),
+    };
+    // Someone taken out of the configuration can't get in any more.
+    let Some(config) = app.users.get(&name) else {
+        return refused();
+    };
+    request.extensions_mut().insert(User {
+        name,
+        admin: config.admin,
+        device,
+    });
+    next.run(request).await
+}
+
+fn admin(user: &User) -> Result<()> {
+    if user.admin {
+        Ok(())
+    } else {
+        Err(Error::new(StatusCode::FORBIDDEN, "only admins can do that"))
+    }
+}
+
+fn now() -> i64 {
+    Timestamp::now().as_second()
+}
+
+/// Whether the server and its database answer.
+#[utoipa::path(get, path = "/health", tag = "server", responses((status = 200)))]
+async fn health(State(app): Shared) -> Result<&'static str> {
+    app.db().ping()?;
+    Ok("ok")
+}
+
+/// Ask for access for a new device. Show the code, and poll until it's approved.
+#[utoipa::path(post, path = "/pair", tag = "devices", request_body = PairRequest, responses(
+    (status = 200, body = PairStart),
+    (status = 403, body = ErrorBody, description = "Pairing is turned off"),
+    (status = 429, body = ErrorBody, description = "Too many devices are waiting"),
+))]
+async fn pair(State(app): Shared, Body(body): Body<PairRequest>) -> Result<Json<PairStart>> {
+    if !app.pairing {
+        return Err(Error::new(
+            StatusCode::FORBIDDEN,
+            "pairing is turned off on this server",
+        ));
+    }
+    let name = pairing::device_name(&body.name).ok_or_else(|| {
+        Error::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a device needs a name of 1 to 40 characters",
+        )
+    })?;
+    let start = app.pairings.start(name, now());
+    start.map(Json).ok_or_else(|| {
+        Error::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many devices are waiting; try again later",
+        )
+    })
+}
+
+/// Collect the token once the code is approved. It's given out once.
+#[utoipa::path(get, path = "/pair/{poll_id}", tag = "devices", params(("poll_id" = String, Path)), responses(
+    (status = 200, body = NewDevice),
+    (status = 202, description = "Not approved yet"),
+    (status = 404, body = ErrorBody, description = "Expired, refused or collected"),
+))]
+async fn poll(State(app): Shared, Path(poll_id): Path<String>) -> Response {
+    match app.pairings.poll(&poll_id, now()) {
+        Poll::Waiting => StatusCode::ACCEPTED.into_response(),
+        Poll::Approved(device) => Json(device).into_response(),
+        Poll::Gone => Error::not_found().into_response(),
+    }
+}
+
+/// Who the token belongs to.
+#[utoipa::path(get, path = "/me", tag = "devices", responses((status = 200, body = Me)))]
+async fn me(Extension(user): Extension<User>) -> Json<Me> {
+    Json(Me {
+        user: user.name,
+        admin: user.admin,
+        device: user.device,
+    })
+}
+
+/// Devices waiting for approval. Admins only.
+#[utoipa::path(get, path = "/pairings", tag = "devices", responses((status = 200, body = [Pairing])))]
+async fn pairings(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+) -> Result<Json<Vec<Pairing>>> {
+    admin(&user)?;
+    Ok(Json(app.pairings.waiting(now())))
+}
+
+/// The user a device is for: the one named, or the only one.
+fn device_user(app: &App, name: Option<&str>) -> Result<String> {
+    let invalid = |problem: String| Error::new(StatusCode::UNPROCESSABLE_ENTITY, problem);
+    match name {
+        Some(name) if app.users.contains_key(name) => Ok(name.to_owned()),
+        Some(name) => Err(invalid(format!("there's no user {name}"))),
+        None if app.users.len() == 1 => Ok(app.users.keys().next().cloned().unwrap_or_default()),
+        None => Err(invalid("say which user it's for".to_owned())),
+    }
+}
+
+/// Approve a device's code. Admins only.
+#[utoipa::path(post, path = "/pairings/{code}", tag = "devices", params(("code" = String, Path)),
+    request_body = Approval, responses((status = 204), (status = 404, body = ErrorBody)))]
+async fn approve(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(code): Path<String>,
+    Body(body): Body<Approval>,
+) -> Result<StatusCode> {
+    admin(&user)?;
+    let owner = device_user(&app, body.user.as_deref())?;
+    let add = |name: &str, token: &str| {
+        app.db()
+            .add_device(&owner, name, &pairing::hash(token), Timestamp::now())
+    };
+    match app.pairings.approve(&code, &owner, now(), add)? {
+        Some(_) => Ok(StatusCode::NO_CONTENT),
+        None => Err(Error::not_found()),
+    }
+}
+
+/// Refuse a device's code. Admins only.
+#[utoipa::path(delete, path = "/pairings/{code}", tag = "devices", params(("code" = String, Path)),
+    responses((status = 204), (status = 404, body = ErrorBody)))]
+async fn refuse(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(code): Path<String>,
+) -> Result<StatusCode> {
+    admin(&user)?;
+    if app.pairings.refuse(&code, now()) {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(Error::not_found())
+    }
+}
+
+/// Every device for an admin, and one's own for others.
+#[utoipa::path(get, path = "/devices", tag = "devices", responses((status = 200, body = [Device])))]
+async fn devices(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+) -> Result<Json<Vec<Device>>> {
+    let mut devices = app.db().devices()?;
+    devices.retain(|d| user.admin || d.user == user.name);
+    Ok(Json(devices))
+}
+
+/// Revoke a device's token.
+#[utoipa::path(delete, path = "/devices/{id}", tag = "devices", params(("id" = i64, Path)),
+    responses((status = 204), (status = 404, body = ErrorBody)))]
+async fn remove_device(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode> {
+    let db = app.db();
+    let allowed = db
+        .devices()?
+        .iter()
+        .any(|d| d.id == id && (user.admin || d.user == user.name));
+    if allowed && db.remove_device(id)? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(Error::not_found())
+    }
+}
+
+/// What's in the library, and how the last scan went. Admins only.
+#[utoipa::path(get, path = "/status", tag = "server", responses((status = 200, body = Status)))]
+async fn status(State(app): Shared, Extension(user): Extension<User>) -> Result<Json<Status>> {
+    admin(&user)?;
+    let books = app.db().books()?;
+    let count = |has: fn(&BookSummary) -> bool| books.iter().filter(|b| has(b)).count();
+    let scans = app.scans().clone();
+    Ok(Json(Status {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        books: books.len(),
+        audiobooks: count(|b| b.duration.is_some()),
+        ebooks: count(|b| b.text_type.is_some()),
+        both: count(|b| b.duration.is_some() && b.text_type.is_some()),
+        users: app.users.keys().cloned().collect(),
+        scanning: scans.scanning,
+        scanned: scans.ended,
+        problems: scans.problems,
+    }))
+}
+
+/// Look for new books now. Admins only.
+#[utoipa::path(post, path = "/scan", tag = "server", responses((status = 202)))]
+async fn scan(State(app): Shared, Extension(user): Extension<User>) -> Result<StatusCode> {
+    admin(&user)?;
+    app.request_scan();
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[derive(Deserialize, IntoParams)]
+struct BooksQuery {
+    /// Words that all have to be in the title, subtitle, series, or a name.
+    q: Option<String>,
+}
+
+/// Every book, by title.
+#[utoipa::path(get, path = "/books", tag = "books", params(BooksQuery),
+    responses((status = 200, body = [BookSummary])))]
+async fn books(
+    State(app): Shared,
+    Query(query): Query<BooksQuery>,
+) -> Result<Json<Vec<BookSummary>>> {
+    let mut books = app.db().books()?;
+    if let Some(q) = query.q {
+        let words: Vec<String> = q
+            .to_lowercase()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        books.retain(|b| {
+            let series = b.series.iter().map(|s| &s.name);
+            let all = [&b.title].into_iter().chain(&b.subtitle).chain(&b.authors);
+            let all: Vec<String> = all
+                .chain(&b.narrators)
+                .chain(series)
+                .map(|t| t.to_lowercase())
+                .collect();
+            words.iter().all(|w| all.iter().any(|t| t.contains(w)))
+        });
+    }
+    Ok(Json(books))
+}
+
+/// A book, with its files, chapters, contents and your progress.
+#[utoipa::path(get, path = "/books/{id}", tag = "books", params(("id" = String, Path)),
+    responses((status = 200, body = Book), (status = 404, body = ErrorBody)))]
+async fn book(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+) -> Result<Json<Book>> {
+    app.db()
+        .book(&id, &user.name)?
+        .map(Json)
+        .ok_or_else(Error::not_found)
+}
+
+fn changed(app: &App, user: &User, id: &str) -> Result<Json<Book>> {
+    app.announce();
+    app.db()
+        .book(id, &user.name)?
+        .map(Json)
+        .ok_or_else(Error::not_found)
+}
+
+/// Change details. They then no longer follow the files; null undoes that.
+/// Admins only.
+#[utoipa::path(patch, path = "/books/{id}", tag = "editing", params(("id" = String, Path)),
+    request_body = DetailsChange, responses((status = 200, body = Book), (status = 422, body = ErrorBody)))]
+async fn edit(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+    Body(changes): Body<serde_json::Map<String, serde_json::Value>>,
+) -> Result<Json<Book>> {
+    admin(&user)?;
+    answer(app.db().edit(&id, changes))?;
+    changed(&app, &user, &id)
+}
+
+/// Replace the audio's chapters. Admins only.
+#[utoipa::path(put, path = "/books/{id}/chapters", tag = "editing", params(("id" = String, Path)),
+    request_body = [Chapter], responses((status = 200, body = Book), (status = 422, body = ErrorBody)))]
+async fn set_chapters(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+    Body(chapters): Body<Vec<Chapter>>,
+) -> Result<Json<Book>> {
+    admin(&user)?;
+    answer(app.db().set_chapters(&id, Some(&chapters)))?;
+    changed(&app, &user, &id)
+}
+
+/// Go back to the files' own chapters. Admins only.
+#[utoipa::path(delete, path = "/books/{id}/chapters", tag = "editing", params(("id" = String, Path)),
+    responses((status = 200, body = Book)))]
+async fn reset_chapters(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+) -> Result<Json<Book>> {
+    admin(&user)?;
+    answer(app.db().set_chapters(&id, None))?;
+    changed(&app, &user, &id)
+}
+
+#[derive(Deserialize, IntoParams)]
+struct CoverQuery {
+    /// Resizes it to 200, 400 or 800 pixels wide, whichever is next larger.
+    /// The original when left out.
+    width: Option<u32>,
+}
+
+/// The cover, as JPEG when it's resized. Its `cover` value changes with it, so
+/// add that to the address (`?v=`) to cache it for good.
+#[utoipa::path(get, path = "/books/{id}/cover", tag = "books", params(("id" = String, Path), CoverQuery),
+    responses((status = 200, content_type = "image/*", body = [u8]), (status = 404, body = ErrorBody)))]
+async fn cover(
+    State(app): Shared,
+    Path(id): Path<String>,
+    Query(query): Query<CoverQuery>,
+) -> Result<Response> {
+    let (at, version) = app.db().cover(&id)?.ok_or_else(Error::not_found)?;
+    let read = move || app.covers.read(&at, &version, query.width);
+    let image = tokio::task::spawn_blocking(read).await?.map_err(|e| {
+        Error::new(
+            StatusCode::NOT_FOUND,
+            format!("its cover can't be read: {e:#}"),
+        )
+    })?;
+    let headers = [
+        (header::CONTENT_TYPE, image.mime),
+        (header::CACHE_CONTROL, "private, max-age=31536000"),
+    ];
+    Ok((headers, image.bytes).into_response())
+}
+
+async fn keep_cover(app: &Arc<App>, id: &str, bytes: Vec<u8>) -> Result<()> {
+    let keeper = app.clone();
+    let name = tokio::task::spawn_blocking(move || keeper.covers.keep(&bytes)).await?;
+    let name = name.map_err(|e| Error::new(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")))?;
+    answer(app.db().set_cover(id, Some(&name)))?;
+    Ok(())
+}
+
+/// Set a cover: a JPEG, PNG or WebP of up to 20 MB. Admins only.
+#[utoipa::path(put, path = "/books/{id}/cover", tag = "editing", params(("id" = String, Path)),
+    request_body(content = [u8], content_type = "image/*"),
+    responses((status = 200, body = Book), (status = 422, body = ErrorBody)))]
+async fn set_cover(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> Result<Json<Book>> {
+    admin(&user)?;
+    keep_cover(&app, &id, bytes.into()).await?;
+    changed(&app, &user, &id)
+}
+
+/// Go back to the files' own cover. Admins only.
+#[utoipa::path(delete, path = "/books/{id}/cover", tag = "editing", params(("id" = String, Path)),
+    responses((status = 200, body = Book)))]
+async fn reset_cover(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+) -> Result<Json<Book>> {
+    admin(&user)?;
+    answer(app.db().set_cover(&id, None))?;
+    changed(&app, &user, &id)
+}
+
+async fn send(
+    app: &App,
+    id: &str,
+    format: Format,
+    index: usize,
+    request: Request,
+) -> Result<Response> {
+    let (path, mime) = app
+        .db()
+        .file(id, format, index)?
+        .ok_or_else(Error::not_found)?;
+    // Answers ranges, and If-Modified-Since.
+    let mut response = ServeFile::new(path)
+        .try_call(request)
+        .await?
+        .into_response();
+    if response.status().is_success() {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, mime.parse()?);
+    } else if response.status() == StatusCode::NOT_FOUND {
+        // Gone since the last scan.
+        return Err(Error::not_found());
+    }
+    Ok(response)
+}
+
+/// One of the audio files, by its index. Ranges work, so it can be streamed.
+#[utoipa::path(get, path = "/books/{id}/audio/{index}", tag = "books",
+    params(("id" = String, Path), ("index" = usize, Path)),
+    responses((status = 200, content_type = "audio/*", body = [u8]), (status = 206), (status = 404, body = ErrorBody)))]
+async fn audio(
+    State(app): Shared,
+    Path((id, index)): Path<(String, usize)>,
+    request: Request,
+) -> Result<Response> {
+    send(&app, &id, Format::Audio, index, request).await
+}
+
+/// The ebook.
+#[utoipa::path(get, path = "/books/{id}/text", tag = "books", params(("id" = String, Path)),
+    responses((status = 200, content_type = "application/*", body = [u8]), (status = 206), (status = 404, body = ErrorBody)))]
+async fn text(State(app): Shared, Path(id): Path<String>, request: Request) -> Result<Response> {
+    send(&app, &id, Format::Text, 0, request).await
+}
+
+/// Put an ebook in with its audiobook, or the other way around, when a scan
+/// didn't see they're the same. Everyone keeps their newest place. Admins only.
+#[utoipa::path(post, path = "/books/{id}/merge", tag = "editing", params(("id" = String, Path)),
+    request_body = MergeRequest, responses((status = 200, body = Book), (status = 422, body = ErrorBody)))]
+async fn merge(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+    Body(body): Body<MergeRequest>,
+) -> Result<Json<Book>> {
+    admin(&user)?;
+    answer(app.db().merge(&id, &body.other))?;
+    changed(&app, &user, &id)
+}
+
+/// Make the ebook a book of its own, and return it. Admins only.
+#[utoipa::path(post, path = "/books/{id}/split", tag = "editing", params(("id" = String, Path)),
+    responses((status = 200, body = Book), (status = 422, body = ErrorBody)))]
+async fn split(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+) -> Result<Json<Book>> {
+    admin(&user)?;
+    let new = answer(app.db().split(&id))?;
+    changed(&app, &user, &new)
+}
+
+#[derive(Deserialize, IntoParams)]
+struct MatchesQuery {
+    /// Audible for an audiobook and Open Library for others, when left out.
+    source: Option<Source>,
+    /// Search for this title instead of the book's.
+    title: Option<String>,
+    author: Option<String>,
+}
+
+/// Look the book up. Nothing is changed. Admins only.
+#[utoipa::path(get, path = "/books/{id}/matches", tag = "editing", params(("id" = String, Path), MatchesQuery),
+    responses((status = 200, body = [Candidate]), (status = 502, body = ErrorBody)))]
+async fn matches(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+    Query(query): Query<MatchesQuery>,
+) -> Result<Json<Vec<Candidate>>> {
+    admin(&user)?;
+    let book = app.db().book(&id, "")?.ok_or_else(Error::not_found)?;
+    let by_default = if book.audio.is_some() {
+        Source::Audible
+    } else {
+        Source::OpenLibrary
+    };
+    let mut like = book.details;
+    if query.title.is_some() || query.author.is_some() {
+        like = Details {
+            title: query.title.unwrap_or(like.title),
+            authors: query.author.map_or(like.authors, |a| vec![a]),
+            ..Details::default()
+        };
+    }
+    let found = app
+        .lookup
+        .search(query.source.unwrap_or(by_default), &like)
+        .await;
+    found
+        .map(Json)
+        .map_err(|e| Error::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))
+}
+
+/// Seconds a recording may differ in length from the one chapters are for.
+const SAME_RECORDING: f64 = 15.0;
+
+/// Take the details of a match. Admins only.
+#[utoipa::path(post, path = "/books/{id}/match", tag = "editing", params(("id" = String, Path)),
+    request_body = MatchRequest, responses((status = 200, body = Book), (status = 422, body = ErrorBody),
+    (status = 502, body = ErrorBody)))]
+async fn take_match(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+    Body(body): Body<MatchRequest>,
+) -> Result<Json<Book>> {
+    admin(&user)?;
+    let failed = |e: anyhow::Error| Error::new(StatusCode::BAD_GATEWAY, format!("{e:#}"));
+    let book = app.db().book(&id, "")?.ok_or_else(Error::not_found)?;
+    let found = app
+        .lookup
+        .find(body.source, &body.id, body.chapters)
+        .await
+        .map_err(failed)?;
+    let found = found.ok_or_else(Error::not_found)?;
+    // Everything is fetched and checked before anything is changed.
+    let invalid = |problem: String| Error::new(StatusCode::UNPROCESSABLE_ENTITY, problem);
+    let chapters = if body.chapters {
+        let (length, chapters) = found
+            .chapters
+            .ok_or_else(|| invalid("it has no chapters".to_owned()))?;
+        let ours = book.audio.map_or(0.0, |a| a.duration);
+        if (length - ours).abs() > SAME_RECORDING {
+            return Err(invalid(format!(
+                "its chapters are for a recording of {length:.0} seconds, and this one has {ours:.0}"
+            )));
+        }
+        Some(chapters)
+    } else {
+        None
+    };
+    let cover = match found.candidate.cover.filter(|_| body.cover) {
+        Some(url) => Some(app.lookup.cover(&url).await.map_err(failed)?),
+        None => None,
+    };
+    let edits = found.candidate.details.beyond(&Details::default());
+    answer(app.db().edit(&id, edits))?;
+    if let Some(chapters) = chapters {
+        answer(app.db().set_chapters(&id, Some(&chapters)))?;
+    }
+    if let Some(cover) = cover {
+        keep_cover(&app, &id, cover).await?;
+    }
+    changed(&app, &user, &id)
+}
+
+#[derive(Deserialize, IntoParams)]
+struct PlaceQuery {
+    /// Seconds into the audio. Give this, or a place in the text.
+    audio: Option<f64>,
+    href: Option<String>,
+    progression: Option<f64>,
+    total: Option<f64>,
+}
+
+/// A place in both formats, for one in either.
+#[derive(Serialize, ToSchema)]
+struct Converted {
+    #[serde(flatten)]
+    place: Place,
+    matched_by: MatchedBy,
+}
+
+/// Find a place in the other format, without going there.
+#[utoipa::path(get, path = "/books/{id}/place", tag = "progress", params(("id" = String, Path), PlaceQuery),
+    responses((status = 200, body = Converted), (status = 422, body = ErrorBody)))]
+async fn place(
+    State(app): Shared,
+    Path(id): Path<String>,
+    Query(query): Query<PlaceQuery>,
+) -> Result<Json<Converted>> {
+    let text = (query.href.is_some() || query.total.is_some()).then_some(TextPlace {
+        href: query.href,
+        progression: query.progression,
+        total: query.total,
+        locator: None,
+    });
+    let (place, matched_by) = answer(app.db().convert(&id, query.audio, text.as_ref()))?;
+    Ok(Json(Converted { place, matched_by }))
+}
+
+/// Say that two places are the same, when switching ends up in the wrong one.
+/// Places around it are then matched by it too, for everyone.
+#[utoipa::path(post, path = "/books/{id}/places", tag = "progress", params(("id" = String, Path)),
+    request_body = Place, responses((status = 204), (status = 422, body = ErrorBody)))]
+async fn add_place(
+    State(app): Shared,
+    Path(id): Path<String>,
+    Body(place): Body<Place>,
+) -> Result<StatusCode> {
+    answer(app.db().add_place(&id, &place))?;
+    app.announce();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Forget all the places that were matched by hand. Admins only.
+#[utoipa::path(delete, path = "/books/{id}/places", tag = "progress", params(("id" = String, Path)),
+    responses((status = 204)))]
+async fn clear_places(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    admin(&user)?;
+    app.db().clear_places(&id)?;
+    app.announce();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Where you are in every book you started, the latest first.
+#[utoipa::path(get, path = "/progress", tag = "progress", responses((status = 200, body = [Progress])))]
+async fn all_progress(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+) -> Result<Json<Vec<Progress>>> {
+    Ok(Json(app.db().all_progress(&user.name)?))
+}
+
+/// Say where you are. The latest `at` wins, so devices that were offline can send
+/// theirs whenever they're back.
+#[utoipa::path(put, path = "/books/{id}/progress", tag = "progress", params(("id" = String, Path)),
+    request_body = ProgressUpdate, responses((status = 200, body = ProgressResult), (status = 422, body = ErrorBody)))]
+async fn set_progress(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+    Body(update): Body<ProgressUpdate>,
+) -> Result<Json<ProgressResult>> {
+    let result = app
+        .db()
+        .set_progress(&id, &user.name, &user.device, &update, Timestamp::now());
+    let result = answer(result)?;
+    app.announce();
+    Ok(Json(result))
+}
+
+/// Forget your progress in a book, and the places you left.
+#[utoipa::path(delete, path = "/books/{id}/progress", tag = "progress", params(("id" = String, Path)),
+    responses((status = 204)))]
+async fn clear_progress(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    app.db().clear_progress(&id, &user.name, Timestamp::now())?;
+    app.announce();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The last 50 places you left by jumping, switching device or format, or coming
+/// back later: to undo a wrong one.
+#[utoipa::path(get, path = "/books/{id}/history", tag = "progress", params(("id" = String, Path)),
+    responses((status = 200, body = [PastPlace])))]
+async fn history(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<PastPlace>>> {
+    Ok(Json(app.db().history(&id, &user.name)?))
+}
+
+#[derive(Deserialize, IntoParams)]
+struct ChangesQuery {
+    /// `next` from the last answer, or 0 for everything.
+    #[serde(default)]
+    since: i64,
+}
+
+/// What changed since last time: enough to keep a copy of the library and your
+/// progress. If `next` is below `since`, the server went back to a backup: start
+/// over from 0.
+#[utoipa::path(get, path = "/changes", tag = "progress", params(ChangesQuery),
+    responses((status = 200, body = Changes)))]
+async fn changes(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Query(query): Query<ChangesQuery>,
+) -> Result<Json<Changes>> {
+    Ok(Json(app.db().changes(&user.name, query.since)?))
+}
+
+/// A stream of server-sent events, one with the newest `seq` right away and after
+/// every change. Ask `/changes` for what it was.
+#[utoipa::path(get, path = "/events", tag = "progress",
+    responses((status = 200, content_type = "text/event-stream", body = String)))]
+async fn events(State(app): Shared) -> Sse<impl Stream<Item = Result<sse::Event, Infallible>>> {
+    let changes = WatchStream::new(app.changes()).take_while(|seq| *seq >= 0);
+    let events = changes.map(|seq| Ok(sse::Event::default().data(seq.to_string())));
+    Sse::new(events).keep_alive(sse::KeepAlive::default())
+}
+
+/// This description.
+#[utoipa::path(get, path = "/openapi.json", tag = "server", responses((status = 200)))]
+async fn openapi() -> Json<utoipa::openapi::OpenApi> {
+    Json(spec())
+}
+
+fn public_routes() -> OpenApiRouter<Arc<App>> {
+    OpenApiRouter::new()
+        .routes(routes!(pair))
+        .routes(routes!(poll))
+        .routes(routes!(openapi))
+}
+
+/// The routes that need to know who's asking.
+fn user_routes() -> OpenApiRouter<Arc<App>> {
+    OpenApiRouter::new()
+        .routes(routes!(me))
+        .routes(routes!(pairings))
+        .routes(routes!(approve, refuse))
+        .routes(routes!(devices))
+        .routes(routes!(remove_device))
+        .routes(routes!(status))
+        .routes(routes!(scan))
+        .routes(routes!(books))
+        .routes(routes!(book, edit))
+        .routes(routes!(set_chapters, reset_chapters))
+        .routes(routes!(merge))
+        .routes(routes!(split))
+        .routes(routes!(matches))
+        .routes(routes!(take_match))
+        .routes(routes!(place))
+        .routes(routes!(add_place, clear_places))
+        .routes(routes!(all_progress))
+        .routes(routes!(set_progress, clear_progress))
+        .routes(routes!(history))
+        .routes(routes!(changes))
+        .layer(CompressionLayer::new())
+        // Not compressed: files are already, and events have to go out at once.
+        .routes(routes!(cover, set_cover, reset_cover))
+        .routes(routes!(audio))
+        .routes(routes!(text))
+        .routes(routes!(events))
+        .layer(DefaultBodyLimit::max(LARGEST_COVER))
+}
+
+pub fn spec() -> utoipa::openapi::OpenApi {
+    use utoipa::openapi::security::{
+        HttpAuthScheme, HttpBuilder, SecurityRequirement, SecurityScheme,
+    };
+
+    let mut users = user_routes().into_openapi();
+    for path in users.paths.paths.values_mut() {
+        let all = [
+            &mut path.get,
+            &mut path.put,
+            &mut path.post,
+            &mut path.delete,
+            &mut path.patch,
+        ];
+        for operation in all.into_iter().flatten() {
+            operation.security = Some(vec![SecurityRequirement::new(
+                "token",
+                Vec::<String>::new(),
+            )]);
+        }
+    }
+    let mut spec = OpenApiRouter::<Arc<App>>::new()
+        .routes(routes!(health))
+        .nest(
+            "/api/v1",
+            public_routes().merge(OpenApiRouter::with_openapi(users)),
+        )
+        .into_openapi();
+    spec.info.title = "Play by Play".to_owned();
+    // The API's version, not the server's.
+    spec.info.version = "1".to_owned();
+    spec.info.description = Some(
+        "An audiobook and ebook server that keeps one place in both. Errors are an `ErrorBody`."
+            .to_owned(),
+    );
+    spec.info.license = None;
+    spec.info.contact = None;
+    let scheme = HttpBuilder::new()
+        .scheme(HttpAuthScheme::Bearer)
+        .description(Some(format!(
+            "A device's token. GET requests can send it in a `{COOKIE}` cookie instead, for media players."
+        )))
+        .build();
+    spec.components
+        .get_or_insert_default()
+        .security_schemes
+        .insert("token".to_owned(), SecurityScheme::Http(scheme).into());
+    spec
+}
+
+/// The server's routes.
+pub fn router(app: &Arc<App>) -> Router {
+    let users = user_routes().layer(middleware::from_fn_with_state(app.clone(), authenticate));
+    let (router, _) = OpenApiRouter::new()
+        .routes(routes!(health))
+        .nest("/api/v1", public_routes().merge(users))
+        .split_for_parts();
+    router
+        .fallback(|| async { Error::not_found() })
+        .with_state(app.clone())
+}
+
+/// The same routes for `pbp`, which is always an admin. What's about
+/// someone's own progress is empty.
+pub fn control_routes(app: &Arc<App>) -> Router {
+    let control = User {
+        name: String::new(),
+        admin: true,
+        device: "pbp".to_owned(),
+    };
+    let (router, _) = OpenApiRouter::new()
+        .nest("/api/v1", user_routes().layer(Extension(control)))
+        .split_for_parts();
+    router.with_state(app.clone())
+}
+
+/// Adds a device without pairing, and returns its token.
+pub fn add_device(app: &App, name: &str, user: Option<&str>) -> Result<NewDevice> {
+    let user = device_user(app, user)?;
+    let name = pairing::device_name(name).ok_or_else(|| {
+        Error::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a device needs a name of 1 to 40 characters",
+        )
+    })?;
+    let token = pairing::new_token();
+    app.db()
+        .add_device(&user, &name, &pairing::hash(&token), Timestamp::now())?;
+    Ok(NewDevice { name, user, token })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHECKED_IN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/openapi.json");
+
+    /// Compared as values, so the formatter can lay it out its own way.
+    /// `just openapi` rewrites it.
+    #[test]
+    fn the_checked_in_description_is_current() {
+        let current = serde_json::to_value(spec()).unwrap();
+        if std::env::var_os("UPDATE_OPENAPI").is_some() {
+            std::fs::write(CHECKED_IN, format!("{current:#}\n")).unwrap();
+        }
+        let checked_in = std::fs::read_to_string(CHECKED_IN).unwrap_or_default();
+        let checked_in: serde_json::Value = serde_json::from_str(&checked_in).unwrap_or_default();
+        assert!(
+            checked_in == current,
+            "docs/openapi.json is out of date: run `just openapi`"
+        );
+    }
+
+    #[test]
+    fn tokens_come_in_a_header_or_a_cookie() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            "a=b; play_by_play_token=abc".parse().unwrap(),
+        );
+        assert_eq!(token(&headers, &Method::GET).as_deref(), Some("abc"));
+        assert_eq!(token(&headers, &Method::PUT), None);
+        headers.insert(header::AUTHORIZATION, "Bearer def".parse().unwrap());
+        assert_eq!(token(&headers, &Method::PUT).as_deref(), Some("def"));
+    }
+}

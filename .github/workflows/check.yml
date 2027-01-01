@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2027 Chris Palmer
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Check
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    uses: red-oxide/github-workflows/.github/workflows/check.yml@master
+    with:
+      cachix: red-oxide
+    secrets:
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}

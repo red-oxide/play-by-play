@@ -1,0 +1,93 @@
+# SPDX-FileCopyrightText: 2027 Chris Palmer
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The server (its tests run in the build), its NixOS module in a VM, and the
+# licenses. Clippy is in packages.nix.
+{ self, ... }:
+{
+  perSystem =
+    {
+      pkgs,
+      lib,
+      config,
+      ...
+    }:
+    {
+      checks = {
+        inherit (config.packages) play-by-play;
+
+        # Every file has an SPDX license and copyright (https://reuse.software).
+        reuse = pkgs.runCommand "play-by-play-reuse-lint" { nativeBuildInputs = [ pkgs.reuse ]; } ''
+          cd ${self}
+          reuse lint
+          touch $out
+        '';
+      }
+      // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        # The sandboxed service on real files, made with ffmpeg.
+        module = pkgs.testers.runNixOSTest {
+          name = "play-by-play";
+          nodes.machine = {
+            imports = [ self.nixosModules.default ];
+            environment.systemPackages = [ pkgs.ffmpeg-headless ];
+            users.groups.media = { };
+            systemd.tmpfiles.rules = [ "d /srv/Books 2770 root media" ];
+            services.play-by-play = {
+              enable = true;
+              libraries.books = "/srv/Books";
+              extraGroups = [ "media" ];
+              users = {
+                chris.admin = true;
+                anna = { };
+              };
+            };
+          };
+          testScript = ''
+            import json
+
+            def api(path, *options):
+                return json.loads(machine.succeed(
+                    f"curl -sf localhost:8490/api/v1{path} -H 'Authorization: Bearer {token}'"
+                    f" -H 'Content-Type: application/json' {' '.join(options)}"
+                ))
+
+            machine.wait_for_unit("play-by-play.service")
+            machine.succeed("curl -sf localhost:8490/health")
+            machine.fail("curl -sf localhost:8490/api/v1/books")
+            token = machine.succeed("pbp add-device phone --user chris").strip()
+
+            # Only root and the group can read it.
+            machine.succeed(
+                "mkdir -m 2770 '/srv/Books/Jane Austen'",
+                "ffmpeg -loglevel error -f lavfi -i sine=d=90 -metadata album=Emma"
+                " '/srv/Books/Jane Austen/emma.m4b'",
+                "chmod 640 '/srv/Books/Jane Austen/emma.m4b'",
+                "pbp scan",
+            )
+            machine.wait_until_succeeds("pbp books | grep Emma")
+            book = api("/books")[0]["id"]
+            place = api(f"/books/{book}/progress", "-X PUT", "-d '{\"audio\": 30}'")
+            assert place["accepted"], place
+            machine.succeed(
+                f"curl -sf -r 0-9 localhost:8490/api/v1/books/{book}/audio/0"
+                f" -H 'Authorization: Bearer {token}' | wc -c | grep -qx 10"
+            )
+
+            # Moved by root, still readable, and the place is kept.
+            machine.succeed("pbp organize --apply")
+            machine.succeed("test -f /srv/Books/Emma/Emma.m4b")
+            machine.succeed("systemctl restart play-by-play.service")
+            machine.wait_for_unit("play-by-play.service")
+            machine.wait_until_succeeds("pbp status | grep 'Last scanned'")
+            assert api(f"/books/{book}")["progress"]["audio"] == 30
+            assert "Couldn't" not in machine.succeed("pbp status")
+
+            machine.succeed("systemctl start play-by-play-backup.service")
+            machine.succeed("ls /var/lib/private/play-by-play/backups/*.db")
+            # Nobody else can use the control socket.
+            machine.fail("runuser -u nobody -- pbp status")
+          '';
+        };
+      };
+    };
+}

@@ -1,0 +1,80 @@
+<!--
+SPDX-FileCopyrightText: 2027 Chris Palmer
+SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+# The API
+
+[`openapi.json`](openapi.json) has every route and type, and the server sends its own
+at `/api/v1/openapi.json`. This is how they fit together.
+
+## Getting in
+
+1. `POST /pair` with the device's name. Show the `code` it returns.
+1. Ask `GET /pair/{poll_id}` every few seconds. It answers 202 until an admin
+   approves the code, then 200 with the token, once. 404 means it expired.
+1. Send the token as `Authorization: Bearer …`. For media players that can't, GET
+   requests also take it in a `play_by_play_token` cookie.
+
+Errors are `{"error": "…"}`, written to be shown. 401 means the token was revoked:
+pair again.
+
+## Keeping a copy
+
+`GET /changes?since=0` returns the whole library and the reader's progress in pages.
+Keep `next`, ask again while `more` is true, and later ask for what's new since.
+Books in `removed` are gone, and so is the progress of those in `cleared`. If `next`
+comes back lower than `since`, the server was restored from a backup: start over.
+
+`GET /events` stays open and sends the newest `seq` after every change, as
+server-sent events. Ask `/changes` then.
+
+Everything else about a book (files, chapters, contents) is at `GET /books/{id}`.
+Fetch it again when the book's `seq` goes up.
+
+## Playing and reading
+
+- An audiobook is one timeline, whatever its files. Each file has the `start` it has
+  in the book, and is at `/books/{id}/audio/{index}`. Ranges work.
+- The ebook is at `/books/{id}/text`, whole.
+- `/books/{id}/cover?width=400&v={cover}` can be cached for good, as `cover` changes
+  with the image.
+
+## Progress
+
+`PUT /books/{id}/progress` with either of:
+
+```json
+{ "at": "2027-01-01T20:00:00Z", "audio": 320.5 }
+```
+
+```json
+{
+  "at": "2027-01-01T20:00:00Z",
+  "text": { "href": "OEBPS/ch2.xhtml", "progression": 0.5 }
+}
+```
+
+- `at` is when the reader was there. Keep it with the place while offline, and send
+  it whenever you can. Only the newest is needed.
+- The answer has the place in both formats. `format` says which one is exact.
+- `accepted: false` means another device was there later. Go to the `progress` in
+  the answer, or ask the reader.
+- `href`, `progression` and `total` are a Readium Locator's `href`, `progression` and
+  `totalProgression`. Put anything else you need back in `locator`. Ebooks other than
+  EPUBs only have `total`.
+- A book is finished when it gets to the end, or with `finished: true`. It stays so
+  until `finished: false`, for reading it again.
+
+## Switching formats
+
+Take the other format's place from the progress. `matched_by` on the book says what to
+expect of it:
+
+- `chapters`: the audio's chapters were found in the table of contents. Usually
+  within a page or so.
+- `length`: only by how far through the book it is. Expect to be pages off, and say
+  so.
+
+To fix a wrong one, let the reader find the same place in both and `POST /books/{id}/places` with it. `GET /books/{id}/place` converts a place without moving
+the reader, for a preview.

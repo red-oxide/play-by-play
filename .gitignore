@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2027 Chris Palmer
+# SPDX-License-Identifier: AGPL-3.0-only
+
+/target
+result
+result-*
+.direnv

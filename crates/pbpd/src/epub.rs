@@ -1,0 +1,666 @@
+// SPDX-FileCopyrightText: 2027 Chris Palmer
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Reads EPUBs: details, the cover, the table of contents, and how much text
+//! there is before each file and heading.
+
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{BufReader, Read},
+    path::Path,
+};
+
+use anyhow::{Context, Result, bail};
+use roxmltree::{Document as Xml, Node, ParsingOptions};
+use zip::ZipArchive;
+
+use crate::{
+    details::{isbn, plain_text, year},
+    model::{Details, Document, Heading, Series, TextIndex},
+};
+
+/// The most of one file in an EPUB to read, so a small download can't unpack to
+/// more than fits in memory.
+const LARGEST_FILE: u64 = 64 * 1024 * 1024;
+/// The most to read from all of them.
+const LARGEST_BOOK: u64 = 512 * 1024 * 1024;
+
+pub struct Info {
+    pub details: Details,
+    pub index: TextIndex,
+    pub has_cover: bool,
+}
+
+struct Epub {
+    zip: ZipArchive<BufReader<File>>,
+    left: u64,
+}
+
+impl Epub {
+    fn open(path: &Path) -> Result<Epub> {
+        let zip = ZipArchive::new(BufReader::new(File::open(path)?))?;
+        Ok(Epub {
+            zip,
+            left: LARGEST_BOOK,
+        })
+    }
+
+    fn bytes(&mut self, name: &str) -> Result<Vec<u8>> {
+        let most = LARGEST_FILE.min(self.left);
+        let file = self
+            .zip
+            .by_name(name)
+            .with_context(|| format!("no {name}"))?;
+        let mut bytes = Vec::new();
+        file.take(most + 1).read_to_end(&mut bytes)?;
+        let read = bytes.len() as u64;
+        if read > most {
+            bail!("{name} is too large");
+        }
+        self.left -= read;
+        Ok(bytes)
+    }
+
+    fn text(&mut self, name: &str) -> Result<String> {
+        let bytes = self.bytes(name)?;
+        let utf16 = |from: fn([u8; 2]) -> u16| {
+            let units = bytes[2..].as_chunks().0.iter().map(|b| from(*b));
+            char::decode_utf16(units)
+                .map(|c| c.unwrap_or('\u{fffd}'))
+                .collect()
+        };
+        let text: String = match bytes.get(..2) {
+            Some([0xfe, 0xff]) => utf16(u16::from_be_bytes),
+            Some([0xff, 0xfe]) => utf16(u16::from_le_bytes),
+            _ => String::from_utf8_lossy(&bytes).into_owned(),
+        };
+        Ok(text.trim_start_matches('\u{feff}').to_owned())
+    }
+}
+
+/// XML, with the entities from HTML that books use without declaring them.
+fn with_entities(text: &str) -> String {
+    let known = [
+        ("&nbsp;", "&#160;"),
+        ("&mdash;", "—"),
+        ("&ndash;", "–"),
+        ("&hellip;", "…"),
+        ("&lsquo;", "‘"),
+        ("&rsquo;", "’"),
+        ("&ldquo;", "“"),
+        ("&rdquo;", "”"),
+        ("&copy;", "©"),
+        ("&shy;", ""),
+    ];
+    let mut text = text.to_owned();
+    for (entity, character) in known {
+        if text.contains(entity) {
+            text = text.replace(entity, character);
+        }
+    }
+    text
+}
+
+fn xml(text: &str) -> Result<Xml<'_>> {
+    let options = ParsingOptions {
+        allow_dtd: true,
+        nodes_limit: 5_000_000,
+        ..ParsingOptions::default()
+    };
+    Ok(Xml::parse_with_options(text, options)?)
+}
+
+pub fn decode(href: &str) -> String {
+    let bytes = href.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = bytes
+            .get(at + 1..at + 3)
+            .and_then(|h| std::str::from_utf8(h).ok());
+        if bytes[at] == b'%'
+            && let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            decoded.push(byte);
+            at += 3;
+        } else {
+            decoded.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// The name in the archive of a link in the file `from`, and its fragment.
+fn resolve(from: &str, href: &str) -> (String, Option<String>) {
+    let (path, fragment) = match href.split_once('#') {
+        Some((path, fragment)) => (path, Some(decode(fragment))),
+        None => (href, None),
+    };
+    if path.is_empty() {
+        return (from.to_owned(), fragment);
+    }
+    let mut parts: Vec<&str> = from.split('/').collect();
+    parts.pop();
+    let path = decode(path);
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    (parts.join("/"), fragment)
+}
+
+fn element<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
+    node.descendants().find(|n| n.tag_name().name() == name)
+}
+
+/// All the text in a node, with its spaces tidied.
+fn text_of(node: Node) -> String {
+    let all: String = node
+        .descendants()
+        .filter(Node::is_text)
+        .filter_map(|n| n.text())
+        .collect();
+    all.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Details from a package document, such as Calibre's `metadata.opf`.
+pub fn from_opf(text: &str) -> Result<Details> {
+    let text = with_entities(text);
+    let package = xml(&text)?;
+    Ok(package_details(&package))
+}
+
+fn package_details(package: &Xml) -> Details {
+    let Some(metadata) = element(package.root(), "metadata") else {
+        return Details::default();
+    };
+    let named = |name: &'static str| {
+        let all = metadata
+            .descendants()
+            .filter(move |n| n.tag_name().name() == name);
+        all.map(|n| (n, text_of(n)))
+            .filter(|(_, text)| !text.is_empty())
+    };
+    // EPUB 3 says more about an element in others that point back at it.
+    let refined = |node: Node, property: &str| {
+        let id = format!("#{}", node.attribute("id")?);
+        named("meta")
+            .find(|(n, _)| {
+                n.attribute("refines") == Some(&id) && n.attribute("property") == Some(property)
+            })
+            .map(|(_, text)| text)
+    };
+    let attribute = |node: Node, name: &str| {
+        let mut attributes = node.attributes();
+        attributes
+            .find(|a| a.name() == name)
+            .map(|a| a.value().to_owned())
+    };
+    let old_meta = |name: &str| {
+        let mut all = metadata
+            .descendants()
+            .filter(|n| n.attribute("name") == Some(name));
+        all.find_map(|n| n.attribute("content")).map(str::to_owned)
+    };
+
+    let mut details = Details::default();
+    for (node, text) in named("title") {
+        if refined(node, "title-type").as_deref() == Some("subtitle") {
+            details.subtitle = Some(text);
+        } else if details.title.is_empty() {
+            details.title = text;
+        }
+    }
+    for (node, text) in named("creator").chain(named("contributor")) {
+        let creator = node.tag_name().name() == "creator";
+        let role = attribute(node, "role").or_else(|| refined(node, "role"));
+        match role.as_deref() {
+            Some("nrt") => details.narrators.push(text),
+            Some("aut") => details.authors.push(text),
+            None if creator => details.authors.push(text),
+            _ => {}
+        }
+    }
+    for (node, text) in named("identifier") {
+        let scheme = attribute(node, "scheme").unwrap_or_default().to_lowercase();
+        let is_isbn = scheme == "isbn" || text.to_lowercase().contains("isbn");
+        if is_isbn && details.isbn.is_none() {
+            details.isbn = isbn(&text);
+        } else if matches!(scheme.as_str(), "amazon" | "mobi-asin" | "asin") {
+            // An ebook's own, which Audible doesn't know: not kept.
+        }
+    }
+    let first = |name| named(name).next().map(|(_, text)| text);
+    // Not through text_of, which would join its paragraphs.
+    details.description = metadata
+        .descendants()
+        .find(|n| n.tag_name().name() == "description")
+        .and_then(|n| plain_text(n.text()?));
+    details.publisher = first("publisher");
+    details.language = first("language");
+    details.year = first("date").and_then(|d| year(&d));
+    details.genres = named("subject").map(|(_, text)| text).collect();
+    if let Some(name) = old_meta("calibre:series") {
+        let number = old_meta("calibre:series_index");
+        let number = number.map(|n| n.trim_end_matches(".0").to_owned());
+        details.series = vec![Series { name, number }];
+    } else {
+        let collections = named("meta")
+            .filter(|(n, _)| n.attribute("property") == Some("belongs-to-collection"))
+            .filter(|(n, _)| refined(*n, "collection-type").is_none_or(|t| t == "series"));
+        details.series = collections
+            .map(|(n, name)| Series {
+                name,
+                number: refined(n, "group-position"),
+            })
+            .collect();
+    }
+    details
+}
+
+struct Package {
+    name: String,
+    text: String,
+}
+
+fn package(epub: &mut Epub) -> Result<Package> {
+    let container = epub.text("META-INF/container.xml")?;
+    let container = xml(&container)?;
+    let name = element(container.root(), "rootfile")
+        .and_then(|n| n.attribute("full-path"))
+        .context("the container names no package")?
+        .to_owned();
+    let text = with_entities(&epub.text(&name)?);
+    Ok(Package { name, text })
+}
+
+/// The name of the cover image in the archive.
+fn cover_name(package: &Package, opf: &Xml) -> Option<String> {
+    let items = || opf.descendants().filter(|n| n.tag_name().name() == "item");
+    let is_image = |n: &Node| {
+        n.attribute("media-type")
+            .is_some_and(|m| m.starts_with("image/"))
+    };
+    let by_id = || {
+        let mut metas = opf
+            .descendants()
+            .filter(|n| n.attribute("name") == Some("cover"));
+        let id = metas.find_map(|n| n.attribute("content"))?;
+        items().find(|n| n.attribute("id") == Some(id) && is_image(n))
+    };
+    let property = |n: &Node| {
+        let properties = n.attribute("properties").unwrap_or_default();
+        properties.split_whitespace().any(|p| p == "cover-image")
+    };
+    let guess = |n: &Node| {
+        let id = n.attribute("id").unwrap_or_default().to_lowercase();
+        is_image(n) && id.contains("cover")
+    };
+    let item = items()
+        .find(property)
+        .or_else(by_id)
+        .or_else(|| items().find(guess))?;
+    Some(resolve(&package.name, item.attribute("href")?).0)
+}
+
+/// Characters that aren't spaces, and how many come before each id.
+#[derive(Default)]
+struct Measure {
+    length: u64,
+    ids: HashMap<String, u64>,
+}
+
+impl Measure {
+    fn text(&mut self, text: &str) {
+        self.length += text.chars().filter(|c| !c.is_whitespace()).count() as u64;
+    }
+
+    fn id(&mut self, id: &str) {
+        self.ids.entry(id.to_owned()).or_insert(self.length);
+    }
+}
+
+fn skipped(name: &str) -> bool {
+    matches!(name, "head" | "script" | "style" | "template")
+}
+
+fn measure(text: &str) -> Measure {
+    let mut measure = Measure::default();
+    let tidy = with_entities(text);
+    if let Ok(document) = xml(&tidy) {
+        let skip = |n: &Node| n.ancestors().any(|a| skipped(a.tag_name().name()));
+        // Ancestors are only looked at when there's something to skip in the body.
+        let any = element(document.root(), "body")
+            .is_some_and(|b| b.descendants().any(|n| skipped(n.tag_name().name())));
+        let body = element(document.root(), "body").unwrap_or(document.root());
+        for node in body.descendants() {
+            if any && skip(&node) {
+                continue;
+            }
+            if node.is_text() {
+                measure.text(node.text().unwrap_or_default());
+            }
+            for name in ["id", "name"] {
+                if let Some(id) = node.attribute(name) {
+                    measure.id(id);
+                }
+            }
+        }
+        return measure;
+    }
+    // Not well-formed: read it as browsers would.
+    let document = dom_query::Document::from(text);
+    let root = document.root();
+    let mut next = root.first_child();
+    while let Some(node) = next {
+        let name = node.node_name().unwrap_or_default();
+        if node.is_text() {
+            measure.text(&node.text());
+        }
+        for name in ["id", "name"] {
+            if let Some(id) = node.attr(name) {
+                measure.id(&id);
+            }
+        }
+        let child = if skipped(&name) {
+            None
+        } else {
+            node.first_child()
+        };
+        next = child.or_else(|| {
+            let mut up = Some(node);
+            while let Some(node) = up {
+                if let Some(sibling) = node.next_sibling() {
+                    return Some(sibling);
+                }
+                up = node.parent();
+            }
+            None
+        });
+    }
+    measure
+}
+
+/// A title, how deep it is, and its link.
+type Link = (String, usize, String);
+
+/// An EPUB 3 navigation document.
+fn from_nav(document: &Xml) -> Vec<Link> {
+    fn list(node: Node, depth: usize, links: &mut Vec<Link>) {
+        for item in node.children().filter(|n| n.tag_name().name() == "li") {
+            for child in item.children() {
+                match child.tag_name().name() {
+                    "a" => {
+                        let href = child.attribute("href").unwrap_or_default();
+                        links.push((text_of(child), depth, href.to_owned()));
+                    }
+                    "ol" if depth < 16 => list(child, depth + 1, links),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut navs = document
+        .descendants()
+        .filter(|n| n.tag_name().name() == "nav");
+    let contents = navs.find(|n| {
+        let mut attributes = n.attributes();
+        attributes.any(|a| a.name() == "type" && a.value().split_whitespace().any(|t| t == "toc"))
+    });
+    let mut links = Vec::new();
+    if let Some(ol) = contents.and_then(|n| element(n, "ol")) {
+        list(ol, 0, &mut links);
+    }
+    links
+}
+
+/// An EPUB 2 NCX.
+fn from_ncx(document: &Xml) -> Vec<Link> {
+    let points = document
+        .descendants()
+        .filter(|n| n.tag_name().name() == "navPoint");
+    points
+        .filter_map(|point| {
+            let child = |name| point.children().find(|n| n.tag_name().name() == name);
+            let depth = point
+                .ancestors()
+                .skip(1)
+                .filter(|n| n.tag_name().name() == "navPoint");
+            let href = child("content")?.attribute("src")?;
+            Some((text_of(child("navLabel")?), depth.count(), href.to_owned()))
+        })
+        .collect()
+}
+
+pub fn read(path: &Path) -> Result<Info> {
+    let mut epub = Epub::open(path)?;
+    let package = package(&mut epub)?;
+    let opf = xml(&package.text)?;
+    let items: HashMap<&str, Node> = opf
+        .descendants()
+        .filter(|n| n.tag_name().name() == "item")
+        .filter_map(|n| Some((n.attribute("id")?, n)))
+        .collect();
+    let spine = element(opf.root(), "spine").context("it has no spine")?;
+
+    let mut index = TextIndex::default();
+    let mut ids: HashMap<String, (u64, HashMap<String, u64>)> = HashMap::new();
+    for reference in spine
+        .children()
+        .filter(|n| n.tag_name().name() == "itemref")
+    {
+        let Some(href) = reference
+            .attribute("idref")
+            .and_then(|id| items.get(id)?.attribute("href"))
+        else {
+            continue;
+        };
+        let (href, _) = resolve(&package.name, href);
+        // One that's missing or damaged leaves the rest readable.
+        let measure = match epub.text(&href) {
+            Ok(text) if reference.attribute("linear") != Some("no") => measure(&text),
+            _ => Measure::default(),
+        };
+        index.documents.push(Document {
+            href: href.clone(),
+            start: index.length,
+            length: measure.length,
+        });
+        ids.insert(href, (index.length, measure.ids));
+        index.length += measure.length;
+    }
+    if index.documents.is_empty() {
+        bail!("it has no text");
+    }
+
+    let nav = items.values().find(|n| {
+        let properties = n.attribute("properties").unwrap_or_default();
+        properties.split_whitespace().any(|p| p == "nav")
+    });
+    let ncx = spine
+        .attribute("toc")
+        .and_then(|id| items.get(id))
+        .or_else(|| {
+            let ncx = Some("application/x-dtbncx+xml");
+            items.values().find(|n| n.attribute("media-type") == ncx)
+        });
+    for (item, links) in [(nav, from_nav as fn(&Xml) -> Vec<Link>), (ncx, from_ncx)] {
+        let Some(href) = item.and_then(|n| n.attribute("href")) else {
+            continue;
+        };
+        let (from, _) = resolve(&package.name, href);
+        let Ok(text) = epub.text(&from) else {
+            continue;
+        };
+        let text = with_entities(&text);
+        let Ok(document) = xml(&text) else {
+            continue;
+        };
+        for (title, depth, href) in links(&document) {
+            let (href, fragment) = resolve(&from, &href);
+            let Some((start, ids)) = ids.get(&href) else {
+                continue;
+            };
+            let into = fragment.as_ref().and_then(|f| ids.get(f)).copied();
+            index.headings.push(Heading {
+                title,
+                depth,
+                href: match fragment {
+                    Some(fragment) => format!("{href}#{fragment}"),
+                    None => href,
+                },
+                start: start + into.unwrap_or(0),
+            });
+        }
+        if !index.headings.is_empty() {
+            break;
+        }
+    }
+    Ok(Info {
+        details: package_details(&opf),
+        index,
+        has_cover: cover_name(&package, &opf).is_some(),
+    })
+}
+
+pub fn cover(path: &Path) -> Result<Vec<u8>> {
+    let mut epub = Epub::open(path)?;
+    let package = package(&mut epub)?;
+    let opf = xml(&package.text)?;
+    let name = cover_name(&package, &opf).context("it has no cover")?;
+    epub.bytes(&name)
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    /// Writes an EPUB with these files and returns where it is.
+    pub fn write(path: &Path, files: &[(&str, &str)]) {
+        let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
+        let container = r#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>
+            <rootfile full-path="OEBPS/book.opf"/></rootfiles></container>"#;
+        for (name, text) in files.iter().chain(&[("META-INF/container.xml", container)]) {
+            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    const OPF: &str = r##"<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+      <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+        <dc:title id="t">Emma</dc:title>
+        <dc:creator id="c">Jane Austen</dc:creator>
+        <meta refines="#c" property="role">aut</meta>
+        <dc:contributor id="n">Some Reader</dc:contributor>
+        <meta refines="#n" property="role">nrt</meta>
+        <dc:identifier>urn:isbn:9780141439587</dc:identifier>
+        <dc:date>1815-12-23</dc:date>
+        <dc:description>&lt;p&gt;One.&lt;/p&gt;&lt;p&gt;Two.&lt;/p&gt;</dc:description>
+        <meta property="belongs-to-collection" id="s">Austen</meta>
+        <meta refines="#s" property="group-position">4</meta>
+      </metadata>
+      <manifest>
+        <item id="nav" href="nav.xhtml" properties="nav"/>
+        <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+        <item id="img" href="i/c%20v.jpg" media-type="image/jpeg" properties="cover-image"/>
+        <item id="one" href="text/one.xhtml"/>
+        <item id="two" href="text/two.xhtml"/>
+      </manifest>
+      <spine toc="ncx"><itemref idref="one"/><itemref idref="gone"/><itemref idref="two"/></spine>
+    </package>"##;
+
+    const ONE: &str = "<html><head><title/></head><body><p>ab c&nbsp;d</p></body></html>";
+    // Not well-formed.
+    const TWO: &str = "<html><head><title>no</title></head><body><h1>12345</h1><script>x</script><br><p id='b'>67 89</body></html>";
+    const NAV: &str = r#"<html xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol>
+      <li><a href="text/one.xhtml">I. <b>One</b></a><ol><li><a href="text/two.xhtml#b">Inside</a></li></ol></li>
+      <li><a href="text/missing.xhtml">Gone</a></li></ol></nav></body></html>"#;
+
+    #[test]
+    fn a_book_is_read() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a.epub");
+        write(
+            &path,
+            &[
+                ("OEBPS/book.opf", OPF),
+                ("OEBPS/nav.xhtml", NAV),
+                ("OEBPS/text/one.xhtml", ONE),
+                ("OEBPS/text/two.xhtml", TWO),
+                ("OEBPS/i/c v.jpg", "image"),
+            ],
+        );
+        let book = read(&path).unwrap();
+        assert_eq!(book.details.title, "Emma");
+        assert_eq!(book.details.authors, ["Jane Austen"]);
+        assert_eq!(book.details.narrators, ["Some Reader"]);
+        assert_eq!(book.details.isbn.as_deref(), Some("9780141439587"));
+        assert_eq!(book.details.year, Some(1815));
+        assert_eq!(book.details.description.as_deref(), Some("One.\n\nTwo."));
+        assert_eq!(book.details.series[0].number.as_deref(), Some("4"));
+        // "abcd", then "12345" and "6789".
+        assert_eq!(book.index.length, 13);
+        assert_eq!(book.index.documents[1].start, 4);
+        let headings: Vec<_> = book
+            .index
+            .headings
+            .iter()
+            .map(|h| (h.title.as_str(), h.depth, h.start))
+            .collect();
+        assert_eq!(headings, [("I. One", 0, 0), ("Inside", 1, 9)]);
+        assert_eq!(cover(&path).unwrap(), b"image");
+    }
+
+    #[test]
+    fn older_books_have_an_ncx() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a.epub");
+        let ncx = r#"<ncx><navMap><navPoint><navLabel><text>Part</text></navLabel><content src="text/one.xhtml"/>
+          <navPoint><navLabel><text>Two</text></navLabel><content src="text/two.xhtml"/></navPoint></navPoint></navMap></ncx>"#;
+        write(
+            &path,
+            &[
+                ("OEBPS/book.opf", OPF),
+                ("OEBPS/toc.ncx", ncx),
+                ("OEBPS/text/one.xhtml", ONE),
+                ("OEBPS/text/two.xhtml", TWO),
+            ],
+        );
+        let index = read(&path).unwrap().index;
+        assert_eq!(index.headings[1].title, "Two");
+        assert_eq!((index.headings[1].depth, index.headings[1].start), (1, 4));
+        // The cover it names isn't there.
+        assert!(cover(&path).is_err());
+    }
+
+    #[test]
+    fn what_isnt_a_book_is_an_error() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a.epub");
+        std::fs::write(&path, "not a zip").unwrap();
+        assert!(read(&path).is_err());
+        write(&path, &[("OEBPS/book.opf", "<package/>")]);
+        assert!(read(&path).is_err());
+    }
+
+    #[test]
+    fn links_are_resolved() {
+        assert_eq!(
+            resolve("a/b/c.xhtml", "../d%20e.xhtml#f"),
+            ("a/d e.xhtml".into(), Some("f".into()))
+        );
+        assert_eq!(resolve("a/c.xhtml", "#f").0, "a/c.xhtml");
+        assert_eq!(resolve("c.xhtml", "../../d").0, "d");
+        assert_eq!(decode("100%"), "100%");
+    }
+}
