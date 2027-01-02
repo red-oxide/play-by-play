@@ -16,9 +16,19 @@ const CONTAINER: &[u8] =
 fn zipped(data: &[u8]) -> Vec<u8> {
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-    let names = ["O/c.opf", "O/nav.xhtml", "O/toc.ncx", "O/a.xhtml", "O/b.xhtml", "O/c.jpg"];
+    let names = [
+        "O/c.opf",
+        "O/nav.xhtml",
+        "O/toc.ncx",
+        "O/a.xhtml",
+        "O/b.xhtml",
+        "O/c.jpg",
+    ];
     let files = data.split(|b| *b == 0);
-    for (name, file) in [("META-INF/container.xml", CONTAINER)].into_iter().chain(names.into_iter().zip(files)) {
+    for (name, file) in [("META-INF/container.xml", CONTAINER)]
+        .into_iter()
+        .chain(names.into_iter().zip(files))
+    {
         zip.start_file(name, options).unwrap();
         zip.write_all(file).unwrap();
     }
@@ -29,7 +39,11 @@ fuzz_target!(|data: &[u8]| {
     let Some((kind, data)) = data.split_first() else {
         return;
     };
-    let book = if kind % 2 == 0 { data.to_vec() } else { zipped(data) };
+    let book = if kind % 2 == 0 {
+        data.to_vec()
+    } else {
+        zipped(data)
+    };
     let _ = epub::cover(Cursor::new(&book));
     let Ok(info) = epub::read(Cursor::new(&book)) else {
         return;

@@ -67,9 +67,15 @@ fn epub(title: &str) -> Vec<u8> {
         </manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>"#
     );
     for (name, text) in [
-        ("META-INF/container.xml", r#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#),
+        (
+            "META-INF/container.xml",
+            r#"<container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#,
+        ),
         ("c.opf", &opf),
-        ("n.xhtml", r#"<html><body><nav type="toc"><ol><li><a href="a.xhtml">One</a></li><li><a href="b.xhtml">Two</a></li></ol></nav></body></html>"#),
+        (
+            "n.xhtml",
+            r#"<html><body><nav type="toc"><ol><li><a href="a.xhtml">One</a></li><li><a href="b.xhtml">Two</a></li></ol></nav></body></html>"#,
+        ),
         ("a.xhtml", &text),
         ("b.xhtml", &text),
     ] {
@@ -102,12 +108,21 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
         "state_dir = '{0}/state'\n[libraries]\nbooks = '{0}/Books'\n[users]\nchris.admin = true\nanna = {{}}",
         root.display()
     );
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let app = Arc::new(App::new(&Config::parse(&config).unwrap()).unwrap());
     let token = |user| api::add_device(&app, user, Some(user)).ok().unwrap().token;
     let tokens = [token("chris"), token("anna"), "0".repeat(64)];
     runtime.block_on(app.scan());
-    let books: Vec<String> = app.db().books().unwrap().into_iter().map(|b| b.id).collect();
+    let books: Vec<String> = app
+        .db()
+        .books()
+        .unwrap()
+        .into_iter()
+        .map(|b| b.id)
+        .collect();
     assert_eq!(books.len(), 3);
     let database = root.join("start.db");
     app.db().back_up(&database).unwrap();
@@ -177,11 +192,22 @@ impl Input<'_> {
     }
 
     fn maybe(&mut self, value: impl FnOnce(&mut Self) -> Value) -> Value {
-        if self.byte() % 3 == 0 { Value::Null } else { value(self) }
+        if self.byte() % 3 == 0 {
+            Value::Null
+        } else {
+            value(self)
+        }
     }
 
     fn time(&mut self) -> Value {
-        self.maybe(|i| json!(format!("2026-{:02}-{:02}T0{}:00:00Z", i.byte() % 14, i.byte() % 33, i.byte() % 10)))
+        self.maybe(|i| {
+            json!(format!(
+                "2026-{:02}-{:02}T0{}:00:00Z",
+                i.byte() % 14,
+                i.byte() % 33,
+                i.byte() % 10
+            ))
+        })
     }
 
     fn id(&mut self) -> String {
@@ -214,17 +240,32 @@ impl Input<'_> {
             return serde_json::from_str(&text).unwrap_or(json!(text));
         }
         let path = route.path.as_str();
-        let end = path.rsplit('/').find(|p| !p.starts_with('{')).unwrap_or_default();
+        let end = path
+            .rsplit('/')
+            .find(|p| !p.starts_with('{'))
+            .unwrap_or_default();
         match end {
             "pair" => json!({"name": self.text()}),
             "pairings" => json!({"user": self.maybe(|i| json!(i.pick(&["chris", "anna", "x"])))}),
             "books" => {
                 let mut edits = serde_json::Map::new();
                 for _ in 0..self.byte() % 4 {
-                    let key = self.pick(&["title", "subtitle", "authors", "narrators", "series", "year", "genres", "isbn", "nope"]);
+                    let key = self.pick(&[
+                        "title",
+                        "subtitle",
+                        "authors",
+                        "narrators",
+                        "series",
+                        "year",
+                        "genres",
+                        "isbn",
+                        "nope",
+                    ]);
                     let value = self.maybe(|i| match key {
                         "authors" | "narrators" | "genres" => json!([i.text()]),
-                        "series" => json!([{"name": i.text(), "number": i.maybe(|i| json!(i.text()))}]),
+                        "series" => {
+                            json!([{"name": i.text(), "number": i.maybe(|i| json!(i.text()))}])
+                        }
                         "year" => json!(i.byte()),
                         _ => json!(i.text()),
                     });
@@ -234,7 +275,9 @@ impl Input<'_> {
             }
             "chapters" => {
                 let count = self.byte() % 6;
-                (0..count).map(|_| json!({"title": self.text(), "start": self.number()})).collect()
+                (0..count)
+                    .map(|_| json!({"title": self.text(), "start": self.number()}))
+                    .collect()
             }
             "merge" => json!({"other": self.book()}),
             "places" => json!({"audio": self.number(), "text": self.place()}),
@@ -279,15 +322,29 @@ impl Input<'_> {
             _ => match end {
                 "place" => format!("audio={}", self.number()),
                 "changes" => format!("since={}", self.byte()),
-                "stats" => format!("from=2026-0{}-01&tz={}", self.byte() % 10, self.pick(&["UTC", "America/New_York", "../etc"])),
-                "books" => format!("q={}&sort={}&status={}&author={}", self.text(), self.pick(&["title", "author", "x"]), self.pick(&["unread", "finished"]), self.text()),
+                "stats" => format!(
+                    "from=2026-0{}-01&tz={}",
+                    self.byte() % 10,
+                    self.pick(&["UTC", "America/New_York", "../etc"])
+                ),
+                "books" => format!(
+                    "q={}&sort={}&status={}&author={}",
+                    self.text(),
+                    self.pick(&["title", "author", "x"]),
+                    self.pick(&["unread", "finished"]),
+                    self.text()
+                ),
                 "cover" => format!("width={}", self.byte()),
                 _ => self.text(),
             },
         };
         let plain = |b: u8| b.is_ascii_alphanumeric() || b"=&-_.".contains(&b);
         raw.bytes().fold("?".to_owned(), |all, b| {
-            if plain(b) { all + &char::from(b).to_string() } else { all + &format!("%{b:02X}") }
+            if plain(b) {
+                all + &char::from(b).to_string()
+            } else {
+                all + &format!("%{b:02X}")
+            }
         })
     }
 }
@@ -311,8 +368,21 @@ fuzz_target!(|data: &[u8]| {
         }
         let route = &world.routes[usize::from(input.byte()) % world.routes.len()];
         let who = usize::from(input.byte() % 8).saturating_sub(5);
-        let id = if route.path.contains("/books/") { input.book() } else { input.id() };
-        let id: String = id.bytes().map(|b| if b.is_ascii_alphanumeric() || b == b'-' { char::from(b).to_string() } else { format!("%{b:02X}") }).collect();
+        let id = if route.path.contains("/books/") {
+            input.book()
+        } else {
+            input.id()
+        };
+        let id: String = id
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b == b'-' {
+                    char::from(b).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
         // Another route's, or nobody's.
         let id = if id.is_empty() { "-".to_owned() } else { id };
         let path = route
@@ -326,7 +396,10 @@ fuzz_target!(|data: &[u8]| {
             .method(route.method.as_str())
             .uri(&path)
             .header(header::CONTENT_TYPE, "application/json");
-        request = request.header(header::AUTHORIZATION, format!("Bearer {}", world.tokens[who]));
+        request = request.header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", world.tokens[who]),
+        );
         // Takes away the device that asks, which is fine, but ends the rest.
         if route.path.contains("/devices/") {
             continue;
@@ -336,11 +409,22 @@ fuzz_target!(|data: &[u8]| {
         let (status, answer) = world.runtime.block_on(async {
             let response = world.router.clone().oneshot(request).await.unwrap();
             let status = response.status();
-            (status, response.into_body().collect().await.unwrap().to_bytes())
+            (
+                status,
+                response.into_body().collect().await.unwrap().to_bytes(),
+            )
         });
-        let say = || format!("{} {path} by {who} with {body}: {status} {}", route.method, String::from_utf8_lossy(&answer));
+        let say = || {
+            format!(
+                "{} {path} by {who} with {body}: {status} {}",
+                route.method,
+                String::from_utf8_lossy(&answer)
+            )
+        };
         assert!(!status.is_server_error(), "{}", say());
-        let public = !route.path.starts_with("/api/v1/") || route.path.contains("/pair") && !route.path.contains("/pairings") || route.path.contains("openapi");
+        let public = !route.path.starts_with("/api/v1/")
+            || route.path.contains("/pair") && !route.path.contains("/pairings")
+            || route.path.contains("openapi");
         if who == 2 && !public {
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{}", say());
         }
@@ -349,7 +433,11 @@ fuzz_target!(|data: &[u8]| {
         }
         let now = world.app.db().seq().unwrap();
         assert!(now >= seq, "{}", say());
-        assert!(now == seq || status.is_success(), "a refused request changed something: {}", say());
+        assert!(
+            now == seq || status.is_success(),
+            "a refused request changed something: {}",
+            say()
+        );
         seq = now;
     }
     // Everything can still be read, and is where it can be.
@@ -360,7 +448,10 @@ fuzz_target!(|data: &[u8]| {
         db.collections(user).unwrap();
         for progress in db.all_progress(user).unwrap() {
             assert!((0.0..=1.0).contains(&progress.fraction), "{progress:?}");
-            assert!(progress.audio.is_none_or(|a| (0.0..=60.0).contains(&a)), "{progress:?}");
+            assert!(
+                progress.audio.is_none_or(|a| (0.0..=60.0).contains(&a)),
+                "{progress:?}"
+            );
             let total = progress.text.and_then(|t| t.total);
             assert!(total.is_none_or(|t| (0.0..=1.0).contains(&t)));
         }

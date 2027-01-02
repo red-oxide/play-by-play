@@ -11,7 +11,16 @@ use pbpd::{
     model::{Chapter, Heading, TextIndex},
 };
 
-const TITLES: [&str; 8] = ["Chapter 1", "Chapter Two", "III", "Prologue", "", "Part 1", "4. Home", "é"];
+const TITLES: [&str; 8] = [
+    "Chapter 1",
+    "Chapter Two",
+    "III",
+    "Prologue",
+    "",
+    "Part 1",
+    "4. Home",
+    "é",
+];
 
 fuzz_target!(|data: &[u8]| {
     let mut bytes = data.iter().copied();
@@ -26,7 +35,10 @@ fuzz_target!(|data: &[u8]| {
     let title = |byte: u8| TITLES[usize::from(byte) % TITLES.len()].to_owned();
     let chapters: Vec<Chapter> = starts
         .into_iter()
-        .map(|start| Chapter { title: title(next()), start })
+        .map(|start| Chapter {
+            title: title(next()),
+            start,
+        })
         .collect();
     let headings = (0..headings).map(|_| Heading {
         title: title(next()),
@@ -34,7 +46,11 @@ fuzz_target!(|data: &[u8]| {
         href: String::new(),
         start: (share(next()) * length as f64) as u64,
     });
-    let index = TextIndex { documents: Vec::new(), headings: headings.collect(), length };
+    let index = TextIndex {
+        documents: Vec::new(),
+        headings: headings.collect(),
+        length,
+    };
     let by_hand: Vec<(f64, f64)> = (0..by_hand)
         .map(|_| (share(next()) * duration, share(next()) * length as f64))
         .collect();
@@ -45,8 +61,14 @@ fuzz_target!(|data: &[u8]| {
     for step in 0..=64 {
         let at = f64::from(step) / 64.0;
         let (new_text, new_audio) = (map.to_text(at * duration), map.to_audio(at * length as f64));
-        assert!(new_text >= text && new_text <= length as f64, "{new_text} after {text}");
-        assert!(new_audio >= audio && new_audio <= duration, "{new_audio} after {audio}");
+        assert!(
+            new_text >= text && new_text <= length as f64,
+            "{new_text} after {text}"
+        );
+        assert!(
+            new_audio >= audio && new_audio <= duration,
+            "{new_audio} after {audio}"
+        );
         (text, audio) = (new_text, new_audio);
     }
 });

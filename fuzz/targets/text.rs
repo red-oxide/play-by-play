@@ -27,7 +27,10 @@ fuzz_target!(|text: &str| {
     details::people(text);
     details::letters(text);
     let (one, other) = text.split_at(text.floor_char_boundary(text.len() / 2));
-    assert_eq!(details::natural(one, other), details::natural(other, one).reverse());
+    assert_eq!(
+        details::natural(one, other),
+        details::natural(other, one).reverse()
+    );
     for is_file in [true, false] {
         let found = details::from_path(Path::new(text), is_file);
         found.keys();

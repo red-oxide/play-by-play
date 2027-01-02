@@ -9,7 +9,9 @@ use std::io::Cursor;
 use libfuzzer_sys::fuzz_target;
 use pbpd::audio;
 
-const TYPES: [&str; 9] = ["m4b", "mp3", "flac", "ogg", "opus", "wav", "aac", "aiff", "wma"];
+const TYPES: [&str; 9] = [
+    "m4b", "mp3", "flac", "ogg", "opus", "wav", "aac", "aiff", "wma",
+];
 
 // Panics in the crates that read these are caught, and the file is a damaged one. Only
 // our own are bugs here.

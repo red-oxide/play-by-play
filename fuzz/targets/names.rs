@@ -18,7 +18,9 @@ fn is_plain(name: &str) -> bool {
     matches!((parts.next(), parts.next()), (Some(Component::Normal(one)), None) if one == name)
         && !name.starts_with(['.', '@', '#', ' '])
         && !name.ends_with(['.', ' '])
-        && !name.chars().any(|c| c.is_control() || "/\\:*?\"<>|".contains(c))
+        && !name
+            .chars()
+            .any(|c| c.is_control() || "/\\:*?\"<>|".contains(c))
         && name.len() <= 150
 }
 
@@ -27,7 +29,10 @@ fuzz_target!(|text: &str| {
     let mut line = || lines.next().unwrap_or_default().to_owned();
     let details = Details {
         title: line(),
-        series: vec![Series { name: line(), number: Some(line()) }],
+        series: vec![Series {
+            name: line(),
+            number: Some(line()),
+        }],
         ..Details::default()
     };
     let safe = organize::safe(text);

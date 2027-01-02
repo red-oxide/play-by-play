@@ -65,20 +65,27 @@ make -f lavfi -i color=red:s=16x16 -frames:v 1 "$work/c.jpg"
 make -f lavfi -i color=blue:s=16x16 -frames:v 1 corpus/cover/image.png
 cp "$work/c.jpg" corpus/cover/image.jpg
 make -f lavfi -i color=blue:s=16x16 -frames:v 1 corpus/cover/image.webp 2>/dev/null || rm -f corpus/cover/image.webp
+# In the order of targets/audio.rs, which the first byte says.
 number=0
-# In the order of targets/audio.rs.
 for type in m4b mp3 flac ogg opus wav aac aiff wma; do
   format=()
   [[ $type == ogg ]] && format=(-c:a flac)
   [[ $type == opus ]] && format=(-c:a opus -strict -2 -ar 48000 -ac 2)
   if make -f lavfi -i "sine=d=1:r=8000" -i "$work/chapters" -map 0:a -map_metadata 1 -map_chapters 1 "${format[@]}" "$work/a.$type" 2>/dev/null; then
-    { printf "\\$(printf %o "$number")"; cat "$work/a.$type"; } >"corpus/audio/$type"
+    printf '%b' "\\0$number" | cat - "$work/a.$type" >"corpus/audio/$type"
   fi
-  number=$((number + 1))
+  # Octal, as printf wants it.
+  number=$(printf %o $((8#$number + 1)))
 done
 if make -i "$work/a.m4b" -i "$work/c.jpg" -map 0:a -map 1:v -c copy -disposition:v attached_pic "$work/b.m4b" 2>/dev/null; then
-  { printf '\0'; cat "$work/b.m4b"; } >corpus/audio/m4b-cover
+  {
+    printf '\0'
+    cat "$work/b.m4b"
+  } >corpus/audio/m4b-cover
 fi
 if make -i "$work/a.mp3" -i "$work/c.jpg" -map 0:a -map 1:v -c copy "$work/b.mp3" 2>/dev/null; then
-  { printf '\1'; cat "$work/b.mp3"; } >corpus/audio/mp3-cover
+  {
+    printf '\1'
+    cat "$work/b.mp3"
+  } >corpus/audio/mp3-cover
 fi
