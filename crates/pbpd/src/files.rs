@@ -21,8 +21,8 @@ use std::{
 
 use rustix::{
     fs::{
-        AtFlags, Mode, OFlags, RenameFlags, mkdirat, openat, renameat, renameat_with, statat,
-        unlinkat,
+        AtFlags, Mode, OFlags, RawMode, RenameFlags, mkdirat, openat, renameat, renameat_with,
+        statat, unlinkat,
     },
     io::Errno,
 };
@@ -220,7 +220,9 @@ fn make_folder(at: &OwnedFd, name: &OsStr) -> std::result::Result<OwnedFd, Errno
     let like = File::from(at.try_clone().map_err(errno)?)
         .metadata()
         .map_err(errno)?;
-    match mkdirat(at, name, Mode::from_raw_mode(like.mode() & 0o777)) {
+    // The system's own type for it is smaller on a Mac, where the apps' tests build this.
+    let mode = Mode::from_raw_mode((like.mode() & 0o777) as RawMode);
+    match mkdirat(at, name, mode) {
         Ok(()) | Err(Errno::EXIST) => {}
         Err(e) => return Err(e),
     }
