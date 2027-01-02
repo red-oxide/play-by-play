@@ -1,6 +1,204 @@
 {
   "components": {
     "schemas": {
+      "Annotation": {
+        "description": "A bookmark or a highlight. Its places are in both formats, as in `Progress`.",
+        "properties": {
+          "audio": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "book": {
+            "type": "string"
+          },
+          "changed": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "color": {
+            "description": "Whatever the client calls it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "end_audio": {
+            "description": "Where a highlight ends.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "end_text": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TextPlace"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AnnotationKind"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quote": {
+            "description": "The highlighted words.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seq": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "text": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TextPlace"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "book",
+          "kind",
+          "created",
+          "changed",
+          "seq"
+        ],
+        "type": "object"
+      },
+      "AnnotationKind": {
+        "enum": [
+          "bookmark",
+          "highlight"
+        ],
+        "type": "string"
+      },
+      "AnnotationResult": {
+        "properties": {
+          "accepted": {
+            "description": "False when another device changed it later, and `annotation` is then that.",
+            "type": "boolean"
+          },
+          "annotation": {
+            "$ref": "#/components/schemas/Annotation"
+          }
+        },
+        "required": [
+          "accepted",
+          "annotation"
+        ],
+        "type": "object"
+      },
+      "AnnotationUpdate": {
+        "description": "All of an annotation: what's left out is taken to be empty.",
+        "properties": {
+          "audio": {
+            "description": "Seconds into the audiobook. Send this or `text`.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "book": {
+            "type": "string"
+          },
+          "changed": {
+            "description": "When it was made or changed on the device. Now when left out.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "color": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created": {
+            "description": "Kept as it is when left out.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "end_audio": {
+            "description": "Where a highlight ends, in the same format.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "end_text": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TextPlace"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AnnotationKind"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quote": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TextPlace"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "book"
+        ],
+        "type": "object"
+      },
       "Approval": {
         "properties": {
           "user": {
@@ -247,6 +445,31 @@
         ],
         "type": "object"
       },
+      "BookTime": {
+        "properties": {
+          "book": {
+            "type": "string"
+          },
+          "listening": {
+            "format": "double",
+            "type": "number"
+          },
+          "reading": {
+            "format": "double",
+            "type": "number"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "book",
+          "title",
+          "listening",
+          "reading"
+        ],
+        "type": "object"
+      },
       "Candidate": {
         "description": "A book as Audible or Open Library knows it.",
         "properties": {
@@ -284,6 +507,12 @@
       },
       "Changes": {
         "properties": {
+          "annotations": {
+            "items": {
+              "$ref": "#/components/schemas/Annotation"
+            },
+            "type": "array"
+          },
           "books": {
             "items": {
               "$ref": "#/components/schemas/BookSummary"
@@ -294,6 +523,13 @@
             "description": "Books whose progress was deleted.",
             "items": {
               "type": "string"
+            },
+            "type": "array"
+          },
+          "collections": {
+            "description": "Your own collections, and shared ones.",
+            "items": {
+              "$ref": "#/components/schemas/Collection"
             },
             "type": "array"
           },
@@ -318,6 +554,20 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "removed_annotations": {
+            "description": "Annotations that were deleted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "removed_collections": {
+            "description": "Collections that were deleted, or aren't shared with you any more.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -325,6 +575,10 @@
           "removed",
           "progress",
           "cleared",
+          "annotations",
+          "removed_annotations",
+          "collections",
+          "removed_collections",
           "next",
           "more"
         ],
@@ -347,6 +601,131 @@
         ],
         "type": "object"
       },
+      "Collection": {
+        "description": "A list of books someone made.",
+        "properties": {
+          "books": {
+            "description": "Ids of books, in order. Can have some whose files are missing now.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "changed": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "shared": {
+            "description": "Whether everyone sees it. Admins can change shared ones too.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "owner",
+          "shared",
+          "books",
+          "created",
+          "changed",
+          "seq"
+        ],
+        "type": "object"
+      },
+      "CollectionBooks": {
+        "description": "A collection with its books, in its order.",
+        "properties": {
+          "books": {
+            "items": {
+              "$ref": "#/components/schemas/BookSummary"
+            },
+            "type": "array"
+          },
+          "collection": {
+            "$ref": "#/components/schemas/Collection"
+          }
+        },
+        "required": [
+          "collection",
+          "books"
+        ],
+        "type": "object"
+      },
+      "CollectionResult": {
+        "properties": {
+          "accepted": {
+            "description": "False when it was changed later elsewhere, and `collection` is then that.",
+            "type": "boolean"
+          },
+          "collection": {
+            "$ref": "#/components/schemas/Collection"
+          }
+        },
+        "required": [
+          "accepted",
+          "collection"
+        ],
+        "type": "object"
+      },
+      "CollectionUpdate": {
+        "description": "All of a collection: what's left out is taken to be empty.",
+        "properties": {
+          "books": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "changed": {
+            "description": "When it was made or changed on the device. Now when left out.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "shared": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "books"
+        ],
+        "type": "object"
+      },
       "Converted": {
         "allOf": [
           {
@@ -365,6 +744,28 @@
           }
         ],
         "description": "A place in both formats, for one in either."
+      },
+      "DayTime": {
+        "properties": {
+          "date": {
+            "description": "Such as `2027-01-01`.",
+            "type": "string"
+          },
+          "listening": {
+            "format": "double",
+            "type": "number"
+          },
+          "reading": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "date",
+          "listening",
+          "reading"
+        ],
+        "type": "object"
       },
       "Details": {
         "additionalProperties": false,
@@ -652,6 +1053,10 @@
           "device": {
             "type": "string"
           },
+          "uploads": {
+            "description": "Whether you can add books.",
+            "type": "boolean"
+          },
           "user": {
             "type": "string"
           }
@@ -659,7 +1064,8 @@
         "required": [
           "user",
           "admin",
-          "device"
+          "device",
+          "uploads"
         ],
         "type": "object"
       },
@@ -1035,6 +1441,77 @@
         ],
         "type": "object"
       },
+      "Session": {
+        "description": "A time someone listened or read.",
+        "properties": {
+          "book": {
+            "type": "string"
+          },
+          "device": {
+            "type": "string"
+          },
+          "ended": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "format": {
+            "$ref": "#/components/schemas/Format"
+          },
+          "id": {
+            "type": "string"
+          },
+          "seconds": {
+            "format": "double",
+            "type": "number"
+          },
+          "started": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "book",
+          "format",
+          "started",
+          "ended",
+          "seconds",
+          "device"
+        ],
+        "type": "object"
+      },
+      "SessionUpdate": {
+        "properties": {
+          "book": {
+            "type": "string"
+          },
+          "ended": {
+            "description": "When it ended, or how far it has got.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "format": {
+            "$ref": "#/components/schemas/Format"
+          },
+          "seconds": {
+            "description": "How long they listened or read in that time, without pauses. By the clock,\nwhatever the speed.",
+            "format": "double",
+            "type": "number"
+          },
+          "started": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "book",
+          "format",
+          "started",
+          "ended",
+          "seconds"
+        ],
+        "type": "object"
+      },
       "Source": {
         "enum": [
           "audible",
@@ -1042,8 +1519,71 @@
         ],
         "type": "string"
       },
+      "Stats": {
+        "description": "Time is in seconds.",
+        "properties": {
+          "books": {
+            "description": "The books with the most time first.",
+            "items": {
+              "$ref": "#/components/schemas/BookTime"
+            },
+            "type": "array"
+          },
+          "days": {
+            "description": "The days with any, in order. A session counts for the day it started.",
+            "items": {
+              "$ref": "#/components/schemas/DayTime"
+            },
+            "type": "array"
+          },
+          "finished": {
+            "description": "Books finished.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "listening": {
+            "format": "double",
+            "type": "number"
+          },
+          "longest_streak": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reading": {
+            "format": "double",
+            "type": "number"
+          },
+          "sessions": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "streak": {
+            "description": "Days in a row up to today, whatever dates were asked for.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "listening",
+          "reading",
+          "sessions",
+          "finished",
+          "streak",
+          "longest_streak",
+          "days",
+          "books"
+        ],
+        "type": "object"
+      },
       "Status": {
         "properties": {
+          "admins": {
+            "description": "Those of them who are.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "audiobooks": {
             "minimum": 0,
             "type": "integer"
@@ -1095,6 +1635,7 @@
           "ebooks",
           "both",
           "users",
+          "admins",
           "scanning",
           "problems"
         ],
@@ -1200,6 +1741,100 @@
           }
         },
         "type": "object"
+      },
+      "Upload": {
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/UploadFile"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "files"
+        ],
+        "type": "object"
+      },
+      "UploadFile": {
+        "properties": {
+          "name": {
+            "description": "Can differ from what was sent, where that isn't a safe name.",
+            "type": "string"
+          },
+          "received": {
+            "description": "How many bytes of it are here, to go on from.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "size",
+          "received"
+        ],
+        "type": "object"
+      },
+      "UploadFileRequest": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "size"
+        ],
+        "type": "object"
+      },
+      "UploadRequest": {
+        "description": "A book to add. Its files are sent next, one by one.",
+        "properties": {
+          "book": {
+            "description": "The book this is the other format of. When left out, it's put with one that\nhas the same title and author.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "details": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DetailsChange",
+                "description": "What the files don't say, or have wrong. A title is needed for audio in\nseveral files without one."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "files": {
+            "description": "The audio files, ebook, cover and metadata of one book.",
+            "items": {
+              "$ref": "#/components/schemas/UploadFileRequest"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "files"
+        ],
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -1217,6 +1852,136 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/v1/annotations": {
+      "get": {
+        "operationId": "all_annotations",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Annotation"
+                  },
+                  "type": "array"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "All your bookmarks and highlights, by book and place.",
+        "tags": [
+          "annotations"
+        ]
+      }
+    },
+    "/api/v1/annotations/{id}": {
+      "delete": {
+        "operationId": "delete_annotation",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "When it was deleted on the device: something changed later stays. Now when\nleft out.",
+            "in": "path",
+            "name": "at",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "204": {}
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Delete a bookmark or highlight.",
+        "tags": [
+          "annotations"
+        ]
+      },
+      "put": {
+        "operationId": "set_annotation",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnnotationUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnnotationResult"
+                }
+              }
+            }
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "It was deleted since"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Make or change a bookmark or highlight. The id is a UUID the client makes up, so\nsending it again is safe. The latest `changed` wins.",
+        "tags": [
+          "annotations"
+        ]
+      }
+    },
     "/api/v1/authors": {
       "get": {
         "operationId": "authors",
@@ -1438,6 +2203,44 @@
         "summary": "Change details. They then no longer follow the files; null undoes that.\nAdmins only.",
         "tags": [
           "editing"
+        ]
+      }
+    },
+    "/api/v1/books/{id}/annotations": {
+      "get": {
+        "operationId": "annotations",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Annotation"
+                  },
+                  "type": "array"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Your bookmarks and highlights in a book, by place.",
+        "tags": [
+          "annotations"
         ]
       }
     },
@@ -2357,6 +3160,196 @@
         ]
       }
     },
+    "/api/v1/collections": {
+      "get": {
+        "operationId": "collections",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Collection"
+                  },
+                  "type": "array"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Your collections and everyone's shared ones, by name.",
+        "tags": [
+          "collections"
+        ]
+      }
+    },
+    "/api/v1/collections/{id}": {
+      "delete": {
+        "operationId": "delete_collection",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "When it was deleted on the device: something changed later stays. Now when\nleft out.",
+            "in": "path",
+            "name": "at",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Delete a collection. Its books stay.",
+        "tags": [
+          "collections"
+        ]
+      },
+      "get": {
+        "operationId": "collection",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CollectionBooks"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "A collection with its books.",
+        "tags": [
+          "collections"
+        ]
+      },
+      "put": {
+        "operationId": "set_collection",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CollectionUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CollectionResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "It was deleted since"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Make or replace a collection. The id is a UUID the client makes up. The latest\n`changed` wins. Shared ones can be changed by who made them and by admins.",
+        "tags": [
+          "collections"
+        ]
+      }
+    },
     "/api/v1/devices": {
       "get": {
         "operationId": "devices",
@@ -2814,6 +3807,223 @@
         ]
       }
     },
+    "/api/v1/sessions": {
+      "get": {
+        "operationId": "sessions",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "book",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Those that started before this. The last one's `started` gets the next page.",
+            "in": "path",
+            "name": "before",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Session"
+                  },
+                  "type": "array"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "When you listened and read, the latest first, 100 at a time.",
+        "tags": [
+          "stats"
+        ]
+      }
+    },
+    "/api/v1/sessions/{id}": {
+      "delete": {
+        "operationId": "delete_session",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Delete a session, such as one that ran while you slept.",
+        "tags": [
+          "stats"
+        ]
+      },
+      "put": {
+        "operationId": "set_session",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Say that you listened or read for a while. The id is a UUID the client makes up.\nSend it again with the same id as the session goes on.",
+        "tags": [
+          "stats"
+        ]
+      }
+    },
+    "/api/v1/stats": {
+      "get": {
+        "operationId": "stats",
+        "parameters": [
+          {
+            "description": "The first day, such as `2027-01-01`. From the start when left out.",
+            "in": "path",
+            "name": "from",
+            "required": true,
+            "schema": {
+              "format": "date",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "The last day, included.",
+            "in": "path",
+            "name": "to",
+            "required": true,
+            "schema": {
+              "format": "date",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Where days start and end, such as `America/New_York`. UTC when left out.",
+            "in": "path",
+            "name": "tz",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Stats"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Your time added up, by day and by book, with streaks.",
+        "tags": [
+          "stats"
+        ]
+      }
+    },
     "/api/v1/status": {
       "get": {
         "operationId": "status",
@@ -2836,6 +4046,323 @@
         "summary": "What's in the library, and how the last scan went. Admins only.",
         "tags": [
           "server"
+        ]
+      }
+    },
+    "/api/v1/uploads": {
+      "get": {
+        "operationId": "list_uploads",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Upload"
+                  },
+                  "type": "array"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Uploads that aren't finished. Admins only.",
+        "tags": [
+          "uploads"
+        ]
+      },
+      "post": {
+        "operationId": "start_upload",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Upload"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Start adding a book: say what its files are, then send each, then finish.\nAdmins only.",
+        "tags": [
+          "uploads"
+        ]
+      }
+    },
+    "/api/v1/uploads/{id}": {
+      "delete": {
+        "operationId": "delete_upload",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Give up on an upload. They go by themselves after a week, too. Admins only.",
+        "tags": [
+          "uploads"
+        ]
+      },
+      "get": {
+        "operationId": "upload",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Upload"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "How much of an upload has arrived. Admins only.",
+        "tags": [
+          "uploads"
+        ]
+      }
+    },
+    "/api/v1/uploads/{id}/files/{index}": {
+      "put": {
+        "operationId": "upload_file",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "index",
+            "required": true,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Where in the file this starts, to go on after it was cut off: its `received`.",
+            "in": "path",
+            "name": "offset",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "items": {
+                  "format": "int32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Upload"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The library is full"
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Send a file, by its index, or the rest of one. What arrives is kept if it's cut\noff. Admins only.",
+        "tags": [
+          "uploads"
+        ]
+      }
+    },
+    "/api/v1/uploads/{id}/finish": {
+      "post": {
+        "operationId": "finish_upload",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Book"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Put an upload in the library, and get its book. If something about it is wrong,\nit stays, to be deleted or finished later. Admins only.",
+        "tags": [
+          "uploads"
         ]
       }
     },

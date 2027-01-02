@@ -23,7 +23,9 @@ pair again.
 
 `GET /changes?since=0` returns the whole library and the reader's progress in pages.
 Keep `next`, ask again while `more` is true, and later ask for what's new since.
-Books in `removed` are gone, and so is the progress of those in `cleared`. If `next`
+Books in `removed` are gone, and so is the progress of those in `cleared`. Annotations
+and collections come the same way, with `removed_annotations` and
+`removed_collections`. If `next`
 comes back lower than `since`, the server was restored from a backup: start over.
 
 `GET /events` stays open and sends the newest `seq` after every change, as
@@ -84,6 +86,39 @@ Groups hold what `/books` does, so refresh them when `/events` says something ch
   EPUBs only have `total`.
 - A book is finished when it gets to the end, or with `finished: true`. It stays so
   until `finished: false`, for reading it again.
+
+## Bookmarks, highlights and collections
+
+The client makes up a UUID for each and sends all of it with `PUT /annotations/{id}` or
+`PUT /collections/{id}`. So it can be made offline, and sent twice without harm.
+
+- As with progress, send when it was `changed`. The latest wins: `accepted: false` comes
+  with the newer one, and 410 means it was deleted since.
+- Deletions take `?at=` for the same reason.
+- An annotation is made in the audio or the text, like progress, and comes back with both
+  places. A highlight has an end as well. `quote`, `note` and `color` are yours to use.
+- A collection is private unless it's `shared`. Everyone sees a shared one, and its
+  `owner` and admins can change it. `GET /collections/{id}` has its books in order.
+
+## Time spent
+
+While someone listens or reads, send `PUT /sessions/{id}` every minute or so, with a
+UUID for that sitting. `seconds` is the time without pauses, by the clock. Sending it
+again with the same id and a later `ended` lets it grow.
+
+`GET /stats?tz=America/New_York&from=2027-01-01` adds it up by day and by book, with
+streaks. Progress isn't counted by itself, so without sessions there's nothing to add.
+
+## Adding books
+
+Only for admins, and only when `uploads` is true in `GET /me`.
+
+1. `POST /uploads` with the names and sizes of one book's files. Add `details` for what
+   they don't say, and `book` if it's the other format of one that's here.
+1. `PUT /uploads/{id}/files/{index}` with each file as the body. If that's cut off, ask
+   `GET /uploads/{id}` how much was `received` and send the rest with `?offset=`.
+1. `POST /uploads/{id}/finish` returns the book. An error there leaves the upload as it
+   is, to fix or `DELETE`.
 
 ## Switching formats
 

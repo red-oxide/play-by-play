@@ -35,6 +35,7 @@
             services.play-by-play = {
               enable = true;
               libraries.books = "/srv/Books";
+              uploads = "books";
               extraGroups = [ "media" ];
               users = {
                 chris.admin = true;
@@ -81,6 +82,18 @@
             machine.wait_until_succeeds("pbp status | grep 'Last scanned'")
             assert api(f"/books/{book}")["progress"]["audio"] == 30
             assert "Couldn't" not in machine.succeed("pbp status")
+
+            # Added by the server, for everyone in the group.
+            machine.succeed("ffmpeg -loglevel error -f lavfi -i sine=d=5 -metadata album=Persuasion /tmp/p.mp3")
+            size = machine.succeed("stat -c %s /tmp/p.mp3").strip()
+            request = json.dumps({"files": [{"name": "p.mp3", "size": int(size)}]})
+            upload = api("/uploads", "-X POST", f"-d '{request}'")["id"]
+            api(f"/uploads/{upload}/files/0", "-X PUT", "-T /tmp/p.mp3")
+            assert api(f"/uploads/{upload}/finish", "-X POST")["details"]["title"] == "Persuasion"
+            owner = machine.succeed("stat -c '%G %a' /srv/Books/Persuasion/Persuasion.mp3").split()
+            assert owner == ["media", "660"], owner
+            machine.succeed("test -g /srv/Books/Persuasion")
+            machine.fail("test -e /srv/Books/.play-by-play")
 
             machine.succeed("systemctl start play-by-play-backup.service")
             machine.succeed("ls /var/lib/private/play-by-play/backups/*.db")

@@ -4,7 +4,7 @@
 //! Reads Audiobookshelf's database, for `pbp import-audiobookshelf`.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
@@ -14,10 +14,11 @@ use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
 use rusqlite::{Connection, OpenFlags, Row};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::{
     details::{isbn, plain_text, year},
-    import::{ImportBook, ImportProgress},
+    import::{ImportBook, ImportBookmark, ImportCollection, ImportProgress, ImportSession},
     model::{Chapter, Details, Series},
 };
 
@@ -26,10 +27,9 @@ pub struct Library {
     pub books: Vec<ImportBook>,
     /// The cover of each book, if it has one.
     pub covers: Vec<Option<PathBuf>>,
-    /// How many books each user has progress in.
+    /// Everyone with something to take, and how many books they have progress in.
     pub users: BTreeMap<String, usize>,
-    /// Bookmarks, which have no place here yet.
-    pub bookmarks: usize,
+    pub collections: Vec<ImportCollection>,
 }
 
 /// A copy to read, so nothing is left behind in Audiobookshelf's folder.
@@ -113,12 +113,12 @@ pub fn read(database: &Path) -> Result<Library> {
         books: Vec::new(),
         covers: Vec::new(),
         users: BTreeMap::new(),
-        bookmarks: 0,
+        collections: Vec::new(),
     };
 
     let mut items = db
         .prepare(
-            "SELECT li.path, b.* FROM libraryItems li JOIN books b ON b.id = li.mediaId
+            "SELECT li.path, li.id AS item, b.* FROM libraryItems li JOIN books b ON b.id = li.mediaId
          WHERE li.mediaType = 'book' ORDER BY li.path",
         )
         .context("that isn't a database of Audiobookshelf 2.3 or newer")?;
@@ -134,6 +134,12 @@ pub fn read(database: &Path) -> Result<Library> {
         "SELECT u.username, mp.* FROM mediaProgresses mp JOIN users u ON u.id = mp.userId
          WHERE mp.mediaItemId = ? AND mp.mediaItemType = 'book'",
     )?;
+    let mut sessions = db.prepare(
+        "SELECT u.username, ps.* FROM playbackSessions ps JOIN users u ON u.id = ps.userId
+         WHERE ps.mediaItemId = ? AND ps.mediaItemType = 'book' AND ps.timeListening > 0",
+    )?;
+    // Where each book is in the list, by its two ids.
+    let (mut by_book, mut by_item) = (HashMap::new(), HashMap::new());
     let mut rows = items.query([])?;
     while let Some(row) = rows.next()? {
         let id: String = row.get("id")?;
@@ -200,17 +206,102 @@ pub fn read(database: &Path) -> Result<Library> {
                 at: updated,
             });
         }
+        let mut played = sessions.query([&id])?;
+        while let Some(session) = played.next()? {
+            let at = |column| -> rusqlite::Result<Option<Timestamp>> {
+                let text: Option<String> = session.get(column)?;
+                Ok(text.as_deref().and_then(time))
+            };
+            let Some(started) = at("createdAt")? else {
+                continue;
+            };
+            let user: String = session.get("username")?;
+            library.users.entry(user.clone()).or_default();
+            book.sessions.push(ImportSession {
+                id: session.get("id")?,
+                user,
+                started,
+                ended: at("updatedAt")?.unwrap_or(started).max(started),
+                seconds: session.get("timeListening")?,
+            });
+        }
+        by_book.insert(id, library.books.len());
+        by_item.insert(row.get::<_, String>("item")?, library.books.len());
         library
             .covers
             .push(row.get::<_, Option<String>>("coverPath")?.map(Into::into));
         library.books.push(book);
     }
-    let mut users = db.prepare("SELECT bookmarks FROM users")?;
+    let mut users = db.prepare("SELECT username, bookmarks FROM users")?;
     let mut rows = users.query([])?;
     while let Some(row) = rows.next()? {
-        library.bookmarks += list(row, "bookmarks")?.len();
+        let user: String = row.get("username")?;
+        for bookmark in list(row, "bookmarks")? {
+            let item = bookmark["libraryItemId"].as_str().unwrap_or_default();
+            // Podcasts have them too.
+            let (Some(at), Some(audio)) = (by_item.get(item), bookmark["time"].as_f64()) else {
+                continue;
+            };
+            let created = bookmark["createdAt"].as_i64();
+            let created = created.and_then(|c| Timestamp::from_millisecond(c).ok());
+            library.users.entry(user.clone()).or_default();
+            library.books[*at].bookmarks.push(ImportBookmark {
+                id: id_for(&format!("{user} {item} {audio}")),
+                user: user.clone(),
+                audio,
+                note: bookmark["title"].as_str().unwrap_or_default().to_owned(),
+                created: created.unwrap_or_default(),
+            });
+        }
+    }
+    let lists = [
+        "SELECT c.id, c.name, c.description, c.updatedAt, NULL AS username, cb.bookId AS book
+         FROM collections c JOIN collectionBooks cb ON cb.collectionId = c.id
+         ORDER BY c.id, cb.\"order\"",
+        "SELECT p.id, p.name, p.description, p.updatedAt, u.username, pm.mediaItemId AS book
+         FROM playlists p JOIN playlistMediaItems pm ON pm.playlistId = p.id
+         JOIN users u ON u.id = p.userId
+         WHERE pm.mediaItemType = 'book' ORDER BY p.id, pm.\"order\"",
+    ];
+    for sql in lists {
+        let mut query = db.prepare(sql)?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get("id")?;
+            if library.collections.last().is_none_or(|c| c.id != id) {
+                let user: Option<String> = row.get("username")?;
+                if let Some(user) = &user {
+                    library.users.entry(user.clone()).or_default();
+                }
+                let changed: Option<String> = row.get("updatedAt")?;
+                library.collections.push(ImportCollection {
+                    id,
+                    user,
+                    name: row.get("name")?,
+                    description: row
+                        .get::<_, Option<String>>("description")?
+                        .and_then(|d| plain_text(&d)),
+                    books: Vec::new(),
+                    changed: changed.as_deref().and_then(time).unwrap_or_default(),
+                });
+            }
+            let book = by_book.get(&row.get::<_, String>("book")?);
+            if let Some(list) = library.collections.last_mut() {
+                list.books.extend(book);
+            }
+        }
     }
     Ok(library)
+}
+
+/// A UUID for something without one, always the same.
+fn id_for(what: &str) -> String {
+    let hash = Sha256::digest(format!("audiobookshelf {what}"));
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string()
 }
 
 #[cfg(test)]

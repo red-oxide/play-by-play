@@ -25,7 +25,7 @@ image = { version = "0.25.10", default-features = false, features = [
   "png",
   "webp",
 ] }
-jiff = { version = "1.2.0", features = ["serde"] }
+jiff = { version = "1.2.0", features = ["serde", "tzdb-bundle-always"] }
 lofty = "0.26.0"
 mp4ameta = "0.13.0"
 reqwest = { version = "0.13.6", default-features = false, features = [
@@ -41,6 +41,8 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.158"
 sha2 = "0.11.3"
 tokio = { version = "1.55.1", features = [
+  "fs",
+  "io-util",
   "macros",
   "net",
   "rt-multi-thread",

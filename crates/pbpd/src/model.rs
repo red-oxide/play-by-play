@@ -305,6 +305,174 @@ pub struct Place {
     pub text: TextPlace,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotationKind {
+    #[default]
+    Bookmark,
+    /// Has an end.
+    Highlight,
+}
+
+/// A bookmark or a highlight. Its places are in both formats, as in `Progress`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct Annotation {
+    pub id: String,
+    pub book: String,
+    pub kind: AnnotationKind,
+    pub audio: Option<f64>,
+    pub text: Option<TextPlace>,
+    /// Where a highlight ends.
+    pub end_audio: Option<f64>,
+    pub end_text: Option<TextPlace>,
+    /// The highlighted words.
+    pub quote: Option<String>,
+    pub note: Option<String>,
+    /// Whatever the client calls it.
+    pub color: Option<String>,
+    #[schema(value_type = String, format = DateTime)]
+    pub created: Timestamp,
+    #[schema(value_type = String, format = DateTime)]
+    pub changed: Timestamp,
+    pub seq: i64,
+}
+
+/// All of an annotation: what's left out is taken to be empty.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
+pub struct AnnotationUpdate {
+    pub book: String,
+    #[serde(default)]
+    pub kind: AnnotationKind,
+    /// Seconds into the audiobook. Send this or `text`.
+    pub audio: Option<f64>,
+    pub text: Option<TextPlace>,
+    /// Where a highlight ends, in the same format.
+    pub end_audio: Option<f64>,
+    pub end_text: Option<TextPlace>,
+    pub quote: Option<String>,
+    pub note: Option<String>,
+    pub color: Option<String>,
+    /// Kept as it is when left out.
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub created: Option<Timestamp>,
+    /// When it was made or changed on the device. Now when left out.
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub changed: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct AnnotationResult {
+    /// False when another device changed it later, and `annotation` is then that.
+    pub accepted: bool,
+    pub annotation: Annotation,
+}
+
+/// A list of books someone made.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct Collection {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub owner: String,
+    /// Whether everyone sees it. Admins can change shared ones too.
+    pub shared: bool,
+    /// Ids of books, in order. Can have some whose files are missing now.
+    pub books: Vec<String>,
+    #[schema(value_type = String, format = DateTime)]
+    pub created: Timestamp,
+    #[schema(value_type = String, format = DateTime)]
+    pub changed: Timestamp,
+    pub seq: i64,
+}
+
+/// A collection with its books, in its order.
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct CollectionBooks {
+    pub collection: Collection,
+    pub books: Vec<BookSummary>,
+}
+
+/// All of a collection: what's left out is taken to be empty.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
+pub struct CollectionUpdate {
+    pub name: String,
+    pub description: Option<String>,
+    #[serde(default)]
+    pub shared: bool,
+    pub books: Vec<String>,
+    /// When it was made or changed on the device. Now when left out.
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub changed: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct CollectionResult {
+    /// False when it was changed later elsewhere, and `collection` is then that.
+    pub accepted: bool,
+    pub collection: Collection,
+}
+
+/// A time someone listened or read.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct Session {
+    pub id: String,
+    pub book: String,
+    pub format: Format,
+    #[schema(value_type = String, format = DateTime)]
+    pub started: Timestamp,
+    #[schema(value_type = String, format = DateTime)]
+    pub ended: Timestamp,
+    pub seconds: f64,
+    pub device: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct SessionUpdate {
+    pub book: String,
+    pub format: Format,
+    #[schema(value_type = String, format = DateTime)]
+    pub started: Timestamp,
+    /// When it ended, or how far it has got.
+    #[schema(value_type = String, format = DateTime)]
+    pub ended: Timestamp,
+    /// How long they listened or read in that time, without pauses. By the clock,
+    /// whatever the speed.
+    pub seconds: f64,
+}
+
+/// Time is in seconds.
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct Stats {
+    pub listening: f64,
+    pub reading: f64,
+    pub sessions: usize,
+    /// Books finished.
+    pub finished: usize,
+    /// Days in a row up to today, whatever dates were asked for.
+    pub streak: usize,
+    pub longest_streak: usize,
+    /// The days with any, in order. A session counts for the day it started.
+    pub days: Vec<DayTime>,
+    /// The books with the most time first.
+    pub books: Vec<BookTime>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct DayTime {
+    /// Such as `2027-01-01`.
+    pub date: String,
+    pub listening: f64,
+    pub reading: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct BookTime {
+    pub book: String,
+    pub title: String,
+    pub listening: f64,
+    pub reading: f64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 pub struct Changes {
     pub books: Vec<BookSummary>,
@@ -313,6 +481,13 @@ pub struct Changes {
     pub progress: Vec<Progress>,
     /// Books whose progress was deleted.
     pub cleared: Vec<String>,
+    pub annotations: Vec<Annotation>,
+    /// Annotations that were deleted.
+    pub removed_annotations: Vec<String>,
+    /// Your own collections, and shared ones.
+    pub collections: Vec<Collection>,
+    /// Collections that were deleted, or aren't shared with you any more.
+    pub removed_collections: Vec<String>,
     /// Ask again with this.
     pub next: i64,
     /// Whether there's more to ask for right away.
@@ -324,6 +499,8 @@ pub struct Me {
     pub user: String,
     pub admin: bool,
     pub device: String,
+    /// Whether you can add books.
+    pub uploads: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
@@ -382,12 +559,51 @@ pub struct Status {
     pub ebooks: usize,
     pub both: usize,
     pub users: Vec<String>,
+    /// Those of them who are.
+    pub admins: Vec<String>,
     pub scanning: bool,
     /// When the last scan ended.
     #[schema(value_type = Option<String>, format = DateTime)]
     pub scanned: Option<Timestamp>,
     /// What the last scan couldn't read.
     pub problems: Vec<String>,
+}
+
+/// A book to add. Its files are sent next, one by one.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
+pub struct UploadRequest {
+    /// The audio files, ebook, cover and metadata of one book.
+    pub files: Vec<UploadFileRequest>,
+    /// What the files don't say, or have wrong. A title is needed for audio in
+    /// several files without one.
+    #[serde(default)]
+    #[schema(value_type = Option<DetailsChange>)]
+    pub details: serde_json::Map<String, serde_json::Value>,
+    /// The book this is the other format of. When left out, it's put with one that
+    /// has the same title and author.
+    #[serde(default)]
+    pub book: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct UploadFileRequest {
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct Upload {
+    pub id: String,
+    pub files: Vec<UploadFile>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct UploadFile {
+    /// Can differ from what was sent, where that isn't a safe name.
+    pub name: String,
+    pub size: u64,
+    /// How many bytes of it are here, to go on from.
+    pub received: u64,
 }
 
 /// A book as Audible or Open Library knows it.

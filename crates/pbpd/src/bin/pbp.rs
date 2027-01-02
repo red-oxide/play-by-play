@@ -15,7 +15,7 @@ use jiff::Timestamp;
 use pbpd::{
     audiobookshelf,
     control::{AddDevice, Backup, Shelves},
-    import::{Import, Imported},
+    import::{Import, ImportReport},
     model::*,
     organize::{self, Step},
 };
@@ -96,8 +96,8 @@ enum Command {
     Merge { book: String, other: String },
     /// Make the ebook of a book one of its own.
     Split { book: String },
-    /// Bring details, chapters, covers and everyone's places over from
-    /// Audiobookshelf.
+    /// Bring details, chapters, covers, and everyone's places, bookmarks, collections
+    /// and listening time over from Audiobookshelf.
     ///
     /// Do this before organizing the library, while books are where Audiobookshelf
     /// knows them. Stop Audiobookshelf first. It can be run again: whoever has been
@@ -435,7 +435,7 @@ async fn import(server: &Server, database: &Path, users: &[String], dry_run: boo
     for pair in users {
         let (theirs, here) = pair.split_once('=').context("--user is THEIRS=OURS")?;
         if !library.users.contains_key(theirs) {
-            bail!("nobody called {theirs} has progress in Audiobookshelf");
+            bail!("nobody called {theirs} has anything to bring over in Audiobookshelf");
         }
         if !ours.iter().any(|u| u == here) {
             bail!(
@@ -452,9 +452,9 @@ async fn import(server: &Server, database: &Path, users: &[String], dry_run: boo
     }
     for (theirs, books) in &library.users {
         match names.get(theirs) {
-            Some(here) => println!("{theirs}'s place in {books} books is {here}'s here"),
+            Some(here) => println!("{theirs} is {here} here, with a place in {books} books"),
             None => println!(
-                "{theirs}'s place in {books} books is left out: use --user {theirs}=SOMEONE"
+                "{theirs} is left out, with a place in {books} books: use --user {theirs}=SOMEONE"
             ),
         }
     }
@@ -463,22 +463,43 @@ async fn import(server: &Server, database: &Path, users: &[String], dry_run: boo
         for progress in &mut book.progress {
             progress.user = names[&progress.user].clone();
         }
+        book.bookmarks.retain(|b| names.contains_key(&b.user));
+        for bookmark in &mut book.bookmarks {
+            bookmark.user = names[&bookmark.user].clone();
+        }
+        book.sessions.retain(|s| names.contains_key(&s.user));
+        for session in &mut book.sessions {
+            session.user = names[&session.user].clone();
+        }
     }
+    library
+        .collections
+        .retain(|c| c.user.as_ref().is_none_or(|u| names.contains_key(u)));
+    for list in &mut library.collections {
+        list.user = list.user.as_ref().map(|u| names[u].clone());
+    }
+    let status: Status = server.get("/api/v1/status").await?;
+    let shared_owner = status.admins.first().or(ours.first()).cloned();
 
     let import = Import {
         books: library.books,
+        collections: library.collections,
+        shared_owner: shared_owner.unwrap_or_default(),
         dry_run,
     };
     let request = server.ask(Method::POST, "/control/import").json(&import);
-    let results: Vec<Imported> = server.json(request).await?;
+    let report: ImportReport = server.json(request).await?;
     let (mut found, mut places, mut covers) = (0, 0, 0);
-    for ((book, result), cover) in import.books.iter().zip(&results).zip(&library.covers) {
+    let (mut bookmarks, mut sessions) = (0, 0);
+    for ((book, result), cover) in import.books.iter().zip(&report.books).zip(&library.covers) {
         let Some(id) = &result.book else {
             println!("Not here: {} ({})", book.details.title, book.path);
             continue;
         };
         found += 1;
         places += result.progress.len();
+        bookmarks += result.bookmarks;
+        sessions += result.sessions;
         for problem in &result.problems {
             println!("{}: {problem}", book.details.title);
         }
@@ -491,20 +512,22 @@ async fn import(server: &Server, database: &Path, users: &[String], dry_run: boo
             }
         }
     }
+    for problem in &report.problems {
+        println!("{problem}");
+    }
     let total = import.books.len();
-    if dry_run {
-        println!(
-            "{found} of {total} books are here. {places} places would be taken. Nothing was changed."
-        );
-    } else {
-        println!("{found} of {total} books are here. Took {places} places and {covers} covers.");
-    }
-    if library.bookmarks > 0 {
-        println!(
-            "{} bookmarks were left out: there are none here yet.",
-            library.bookmarks
-        );
-    }
+    let lists = report.collections;
+    println!("{found} of {total} books are here.");
+    println!(
+        "{} {places} places, {bookmarks} bookmarks, {lists} collections, {sessions} listening \
+         sessions{}",
+        if dry_run { "Would take" } else { "Took" },
+        if dry_run {
+            ". Nothing was changed.".to_owned()
+        } else {
+            format!(" and {covers} covers.")
+        }
+    );
     Ok(())
 }
 

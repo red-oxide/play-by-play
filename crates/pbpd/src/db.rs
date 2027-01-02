@@ -4,6 +4,10 @@
 //! SQLite storage. Books and progress carry `seq`, a counter that goes up with
 //! every change, so clients can ask for what's new since the last one they saw.
 
+mod annotations;
+mod collections;
+mod sessions;
+
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -120,6 +124,58 @@ const MIGRATIONS: &[&str] = &[
         seen    INTEGER
     ) STRICT;
     ",
+    // 2: bookmarks and highlights, collections, and time spent. Ids are the
+    // clients' own, and deleted rows stay so that other devices hear of it.
+    r"
+    CREATE TABLE annotations (
+        user      TEXT NOT NULL,
+        id        TEXT NOT NULL,
+        book      TEXT NOT NULL REFERENCES books (id),
+        kind      TEXT NOT NULL CHECK (kind IN ('bookmark', 'highlight')),
+        audio     REAL,
+        text      TEXT,
+        fraction  REAL NOT NULL,
+        end_audio REAL,
+        end_text  TEXT,
+        quote     TEXT,
+        note      TEXT,
+        color     TEXT,
+        created   INTEGER NOT NULL,
+        changed   INTEGER NOT NULL,
+        deleted   INTEGER NOT NULL DEFAULT 0,
+        seq       INTEGER NOT NULL UNIQUE,
+        PRIMARY KEY (user, id)
+    ) STRICT;
+    CREATE INDEX annotations_by_book ON annotations (book);
+
+    CREATE TABLE collections (
+        id          TEXT PRIMARY KEY,
+        owner       TEXT NOT NULL,
+        name        TEXT NOT NULL,
+        description TEXT,
+        shared      INTEGER NOT NULL,
+        -- Ids of books, in order.
+        books       TEXT NOT NULL,
+        created     INTEGER NOT NULL,
+        changed     INTEGER NOT NULL,
+        deleted     INTEGER NOT NULL DEFAULT 0,
+        seq         INTEGER NOT NULL UNIQUE
+    ) STRICT;
+
+    CREATE TABLE sessions (
+        user    TEXT NOT NULL,
+        id      TEXT NOT NULL,
+        book    TEXT NOT NULL REFERENCES books (id),
+        format  TEXT NOT NULL,
+        started INTEGER NOT NULL,
+        ended   INTEGER NOT NULL,
+        seconds REAL NOT NULL,
+        device  TEXT NOT NULL,
+        PRIMARY KEY (user, id)
+    ) STRICT;
+    CREATE INDEX sessions_by_start ON sessions (user, started);
+    CREATE INDEX sessions_by_book ON sessions (book);
+    ",
 ];
 
 /// Most changes sent at once.
@@ -157,13 +213,21 @@ pub struct Known {
 pub enum Refusal {
     NotFound,
     Invalid(String),
+    /// Something has to change first.
+    Conflict(String),
+    /// It's someone else's.
+    Forbidden,
+    /// It was deleted since.
+    Gone,
 }
 
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Refusal::NotFound => f.write_str("there's no such thing"),
-            Refusal::Invalid(problem) => f.write_str(problem),
+            Refusal::Invalid(problem) | Refusal::Conflict(problem) => f.write_str(problem),
+            Refusal::Forbidden => f.write_str("that's someone else's"),
+            Refusal::Gone => f.write_str("it was deleted since"),
         }
     }
 }
@@ -735,6 +799,9 @@ impl Db {
         tx.execute("DELETE FROM progress WHERE book = ?", [other])?;
         tx.execute("UPDATE history SET book = ? WHERE book = ?", [id, other])?;
         tx.execute("DELETE FROM places WHERE book = ?", [other])?;
+        annotations::move_to(&tx, other, id, false)?;
+        collections::replace(&tx, other, id)?;
+        tx.execute("UPDATE sessions SET book = ? WHERE book = ?", [id, other])?;
         tx.execute("DELETE FROM books WHERE id = ?", [other])?;
         tx.execute(
             "INSERT INTO removed (book, seq) VALUES (?, ?)",
@@ -777,6 +844,11 @@ impl Db {
                 params![next_seq(&tx)?, user, id],
             )?;
         }
+        annotations::move_to(&tx, id, &new, true)?;
+        tx.execute(
+            "UPDATE sessions SET book = ? WHERE book = ? AND format = 'text'",
+            [&new, id],
+        )?;
         refresh(&tx, &new)?;
         refresh(&tx, id)?;
         tx.commit()?;
@@ -1081,7 +1153,9 @@ impl Db {
             .0
             .query_row(
                 "SELECT seq FROM (SELECT seq FROM books UNION ALL SELECT seq FROM removed
-                    UNION ALL SELECT seq FROM progress WHERE user = ?1)
+                    UNION ALL SELECT seq FROM progress WHERE user = ?1
+                    UNION ALL SELECT seq FROM annotations WHERE user = ?1
+                    UNION ALL SELECT seq FROM collections)
                  WHERE seq > ?2 ORDER BY seq LIMIT 1 OFFSET ?3",
                 params![user, since, PAGE - 1],
                 |r| r.get(0),
@@ -1119,11 +1193,17 @@ impl Db {
                 progress.push(view(&book, stored, &editions));
             }
         }
+        let (annotations, removed_annotations) = self.annotations_since(user, since, next)?;
+        let (collections, removed_collections) = self.collections_since(user, since, next)?;
         Ok(Changes {
             books,
             removed,
             progress,
             cleared,
+            annotations,
+            removed_annotations,
+            collections,
+            removed_collections,
             next,
             more: last.is_some_and(|l| l < newest),
         })
@@ -1416,12 +1496,17 @@ fn progress_of(db: &Connection, id: &str, user: &str) -> Result<Option<Progress>
         .transpose()
 }
 
-/// Progress with the place in the other format worked out.
-#[allow(clippy::cast_precision_loss)]
-fn view(book: &str, stored: Stored, editions: &Editions) -> Progress {
+/// A place in the audio or the text, with the one in the other format worked out.
+/// `fraction` is how far into the text it was, in case the file was replaced.
+fn both_places(
+    audio: Option<f64>,
+    text: Option<TextPlace>,
+    fraction: f64,
+    editions: &Editions,
+) -> (Option<f64>, Option<TextPlace>) {
     let index = editions.text.as_ref().and_then(|t| t.text.as_ref());
     let map = editions.alignment.as_ref();
-    let (audio, text) = match (stored.audio, stored.text) {
+    match (audio, text) {
         (Some(seconds), _) => {
             let text = map
                 .zip(index)
@@ -1429,10 +1514,9 @@ fn view(book: &str, stored: Stored, editions: &Editions) -> Progress {
             (Some(seconds), text)
         }
         (None, Some(mut place)) => {
-            // The file can have been replaced by one without that place.
             let offset = index.and_then(|index| {
                 let by_total = TextPlace {
-                    total: Some(stored.fraction),
+                    total: Some(fraction),
                     ..TextPlace::default()
                 };
                 index.offset(&place).or_else(|| index.offset(&by_total))
@@ -1450,7 +1534,12 @@ fn view(book: &str, stored: Stored, editions: &Editions) -> Progress {
             )
         }
         (None, None) => (None, None),
-    };
+    }
+}
+
+/// Progress with the place in the other format worked out.
+fn view(book: &str, stored: Stored, editions: &Editions) -> Progress {
+    let (audio, text) = both_places(stored.audio, stored.text, stored.fraction, editions);
     Progress {
         book: book.to_owned(),
         format: stored.format,
@@ -1468,7 +1557,10 @@ fn view(book: &str, stored: Stored, editions: &Editions) -> Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Document, File, Heading, TextIndex};
+    use crate::model::{
+        AnnotationKind, AnnotationUpdate, CollectionUpdate, Document, File, Heading, SessionUpdate,
+        TextIndex,
+    };
     use serde_json::json;
 
     fn add(db: &mut Db, book: Option<&str>, format: Format, title: &str) -> String {
@@ -1838,6 +1930,269 @@ mod tests {
             db.book(&id, "chris").unwrap().unwrap().details.title,
             "Emma"
         );
+    }
+
+    fn mark(book: &str, when: i64) -> AnnotationUpdate {
+        AnnotationUpdate {
+            book: book.into(),
+            audio: Some(500.0),
+            changed: Some(at(when)),
+            ..AnnotationUpdate::default()
+        }
+    }
+
+    #[test]
+    fn annotations_are_in_both_formats_and_in_order() {
+        let (mut db, id) = both();
+        let place = |progression| {
+            Some(TextPlace {
+                href: Some("one.xhtml".into()),
+                progression: Some(progression),
+                ..TextPlace::default()
+            })
+        };
+        db.set_annotation("chris", "a", &mark(&id, 0), at(0))
+            .unwrap()
+            .unwrap();
+        let highlight = AnnotationUpdate {
+            kind: AnnotationKind::Highlight,
+            audio: None,
+            text: place(0.25),
+            end_text: place(0.3),
+            quote: Some("Words.".into()),
+            ..mark(&id, 1)
+        };
+        db.set_annotation("chris", "b", &highlight, at(1))
+            .unwrap()
+            .unwrap();
+        let all = db.annotations("chris", Some(&id)).unwrap();
+        assert_eq!(
+            (all[0].id.as_str(), all[0].audio, all[0].end_audio),
+            ("b", Some(250.0), Some(300.0))
+        );
+        assert_eq!(all[1].text.as_ref().unwrap().progression, Some(0.5));
+        assert!(db.annotations("anna", None).unwrap().is_empty());
+
+        for bad in [
+            AnnotationUpdate {
+                audio: Some(9999.0),
+                ..mark(&id, 2)
+            },
+            AnnotationUpdate {
+                audio: None,
+                ..mark(&id, 2)
+            },
+            AnnotationUpdate {
+                end_audio: Some(600.0),
+                ..mark(&id, 2)
+            },
+            AnnotationUpdate {
+                kind: AnnotationKind::Highlight,
+                ..mark(&id, 2)
+            },
+            AnnotationUpdate {
+                kind: AnnotationKind::Highlight,
+                end_audio: Some(1.0),
+                ..mark(&id, 2)
+            },
+            AnnotationUpdate {
+                note: Some("x".repeat(20_001)),
+                ..mark(&id, 2)
+            },
+        ] {
+            assert!(
+                matches!(
+                    db.set_annotation("chris", "c", &bad, at(2)).unwrap(),
+                    Err(Refusal::Invalid(_))
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_latest_change_to_an_annotation_wins() {
+        let (mut db, id) = both();
+        let note = |text: &str, when| AnnotationUpdate {
+            note: Some(text.into()),
+            ..mark(&id, when)
+        };
+        db.set_annotation("chris", "a", &note("new", 10), at(10))
+            .unwrap()
+            .unwrap();
+        let late = db
+            .set_annotation("chris", "a", &note("old", 5), at(20))
+            .unwrap()
+            .unwrap();
+        assert!(!late.accepted);
+        assert_eq!(late.annotation.note.as_deref(), Some("new"));
+        let before = db.seq().unwrap();
+        // Deleted before it was changed: it stays.
+        db.delete_annotation("chris", "a", at(9)).unwrap();
+        assert_eq!(db.annotations("chris", None).unwrap().len(), 1);
+        db.delete_annotation("chris", "a", at(30)).unwrap();
+        assert_eq!(
+            db.changes("chris", before).unwrap().removed_annotations,
+            ["a"]
+        );
+        assert!(
+            db.changes("anna", before)
+                .unwrap()
+                .removed_annotations
+                .is_empty()
+        );
+        assert_eq!(
+            db.set_annotation("chris", "a", &note("x", 30), at(40))
+                .unwrap()
+                .unwrap_err(),
+            Refusal::Gone
+        );
+    }
+
+    #[test]
+    fn collections_are_shared_and_taken_back() {
+        let (mut db, id) = both();
+        let list = |shared, when| CollectionUpdate {
+            name: "Gothic".into(),
+            shared,
+            books: vec![id.clone(), id.clone()],
+            changed: Some(at(when)),
+            ..CollectionUpdate::default()
+        };
+        let set = |db: &mut Db, user: &str, admin, shared, when| {
+            db.set_collection(user, admin, "c", &list(shared, when), at(100))
+                .unwrap()
+                .map(|r| r.accepted)
+        };
+        assert_eq!(set(&mut db, "anna", false, false, 0), Ok(true));
+        assert_eq!(
+            db.collections("anna").unwrap()[0].books,
+            std::slice::from_ref(&id)
+        );
+        // Not even an admin sees a private one.
+        assert!(db.collections("chris").unwrap().is_empty());
+        assert_eq!(set(&mut db, "chris", true, true, 1), Err(Refusal::NotFound));
+
+        assert_eq!(set(&mut db, "anna", false, true, 2), Ok(true));
+        assert_eq!(set(&mut db, "sam", false, true, 3), Err(Refusal::Forbidden));
+        assert_eq!(set(&mut db, "chris", true, true, 4), Ok(true));
+        assert_eq!(db.collection("sam", "c").unwrap().unwrap().1.len(), 1);
+        assert_eq!(db.collections("sam").unwrap()[0].owner, "anna");
+        assert_eq!(set(&mut db, "anna", false, true, 3), Ok(false));
+
+        let before = db.seq().unwrap();
+        assert_eq!(set(&mut db, "anna", false, false, 5), Ok(true));
+        assert_eq!(
+            db.changes("sam", before).unwrap().removed_collections,
+            ["c"]
+        );
+        assert_eq!(db.changes("anna", before).unwrap().collections.len(), 1);
+        assert_eq!(
+            db.delete_collection("sam", false, "c", at(9)).unwrap(),
+            Err(Refusal::NotFound)
+        );
+        db.delete_collection("anna", false, "c", at(9))
+            .unwrap()
+            .unwrap();
+        assert!(db.collections("anna").unwrap().is_empty());
+        let unknown = CollectionUpdate {
+            books: vec!["x".into()],
+            ..list(false, 1)
+        };
+        assert!(
+            db.set_collection("anna", false, "d", &unknown, at(1))
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn time_is_added_up_by_day_and_book() {
+        let (mut db, id) = both();
+        let session = |format, start: &str, minutes: i64| SessionUpdate {
+            book: id.clone(),
+            format,
+            started: start.parse().unwrap(),
+            ended: start.parse::<Timestamp>().unwrap() + jiff::SignedDuration::from_mins(minutes),
+            seconds: 60.0 * f64::from(i32::try_from(minutes).unwrap()),
+        };
+        let now = "2027-01-02T12:00:00Z".parse().unwrap();
+        let mut put = |key: &str, update: &SessionUpdate| {
+            db.set_session("chris", "phone", key, update, now).unwrap()
+        };
+        // The evening before in New York.
+        put("a", &session(Format::Audio, "2027-01-01T02:00:00Z", 10)).unwrap();
+        put("b", &session(Format::Text, "2027-01-01T20:00:00Z", 5)).unwrap();
+        put("b", &session(Format::Text, "2027-01-01T20:00:00Z", 20)).unwrap();
+        // Sent late, from before it grew.
+        put("b", &session(Format::Text, "2027-01-01T20:00:00Z", 15)).unwrap();
+        let fast = SessionUpdate {
+            seconds: 9999.0,
+            ..session(Format::Audio, "2027-01-01T20:00:00Z", 5)
+        };
+        assert!(put("c", &fast).is_err());
+        assert!(put("c", &session(Format::Audio, "2027-01-03T20:00:00Z", 5)).is_err());
+
+        let zone = jiff::tz::TimeZone::get("America/New_York").unwrap();
+        let all = db.stats("chris", None, None, &zone, now).unwrap();
+        assert_eq!(
+            (all.listening, all.reading, all.sessions, all.streak),
+            (600.0, 1200.0, 2, 2)
+        );
+        let days: Vec<_> = all.days.iter().map(|d| d.date.as_str()).collect();
+        assert_eq!(days, ["2026-12-31", "2027-01-01"]);
+        assert_eq!((all.books[0].title.as_str(), all.books.len()), ("Emma", 1));
+        let day = Some(jiff::civil::date(2027, 1, 1));
+        assert_eq!(
+            db.stats("chris", day, day, &zone, now).unwrap().listening,
+            0.0
+        );
+        assert_eq!(
+            db.stats("anna", None, None, &zone, now).unwrap().sessions,
+            0
+        );
+        assert_eq!(db.sessions("chris", Some(&id), None).unwrap()[0].id, "b");
+        assert!(
+            db.delete_session("chris", "b").unwrap() && !db.delete_session("anna", "a").unwrap()
+        );
+    }
+
+    #[test]
+    fn what_someone_made_follows_merged_and_split_books() {
+        let mut db = Db::in_memory().unwrap();
+        let audio = add(&mut db, None, Format::Audio, "Emma");
+        let text = add(&mut db, None, Format::Text, "Emma, a Novel");
+        let in_text = AnnotationUpdate {
+            audio: None,
+            text: Some(TextPlace {
+                total: Some(0.1),
+                ..TextPlace::default()
+            }),
+            ..mark(&text, 0)
+        };
+        db.set_annotation("chris", "a", &in_text, at(0))
+            .unwrap()
+            .unwrap();
+        db.set_annotation("chris", "b", &mark(&audio, 0), at(0))
+            .unwrap()
+            .unwrap();
+        let list = CollectionUpdate {
+            name: "L".into(),
+            books: vec![text.clone(), audio.clone()],
+            ..CollectionUpdate::default()
+        };
+        db.set_collection("chris", true, "c", &list, at(0))
+            .unwrap()
+            .unwrap();
+        db.merge(&audio, &text).unwrap().unwrap();
+        assert_eq!(db.annotations("chris", Some(&audio)).unwrap().len(), 2);
+        assert_eq!(
+            db.collections("chris").unwrap()[0].books,
+            std::slice::from_ref(&audio)
+        );
+        let new = db.split(&audio).unwrap().unwrap();
+        assert_eq!(db.annotations("chris", Some(&new)).unwrap()[0].id, "a");
+        assert_eq!(db.annotations("chris", Some(&audio)).unwrap()[0].id, "b");
     }
 
     #[test]

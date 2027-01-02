@@ -54,7 +54,7 @@ pub struct Plan {
 }
 
 /// A name that any file system and share takes, and that scans don't skip.
-fn safe(name: &str) -> String {
+pub(crate) fn safe(name: &str) -> String {
     let mut safe = String::new();
     for c in name.replace(": ", " - ").chars() {
         safe.push(match c {
@@ -84,7 +84,7 @@ fn padded(number: &str) -> String {
 
 /// The folder of a book's series, if it has one, the start of its own folder's
 /// name, and its title.
-fn names(details: &Details) -> Option<(PathBuf, String, String)> {
+pub(crate) fn names(details: &Details) -> Option<(PathBuf, String, String)> {
     let title = safe(&details.title);
     if title.is_empty() {
         return None;
@@ -101,6 +101,11 @@ fn names(details: &Details) -> Option<(PathBuf, String, String)> {
         }
     }
     Some((series_folder, prefix, title))
+}
+
+/// The first of some people, for a folder's name.
+pub(crate) fn person(list: &[String]) -> Option<String> {
+    list.first().map(|p| safe(p)).filter(|p| !p.is_empty())
 }
 
 fn lower(path: &Path) -> String {
@@ -122,7 +127,6 @@ fn folders(books: &[&OnDisk]) -> HashMap<String, (PathBuf, String)> {
                 continue;
             };
             let mut name = format!("{prefix}{title}");
-            let person = |list: &[String]| list.first().map(|p| safe(p)).filter(|p| !p.is_empty());
             if let Some(author) = person(&book.details.authors).filter(|_| more >= 1) {
                 name = format!("{name} ({author})");
             }
@@ -164,7 +168,7 @@ fn files_in(folder: &Path, discs: &HashSet<PathBuf>) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn book_format(path: &Path) -> Option<Format> {
+pub(crate) fn book_format(path: &Path) -> Option<Format> {
     if audio::mime(path).is_some() {
         Some(Format::Audio)
     } else if crate::scan::TEXT_TYPES.contains(&audio::extension(path).as_str()) {

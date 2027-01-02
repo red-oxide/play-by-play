@@ -154,6 +154,13 @@ pub fn walk(root: &Path) -> Result<Walk> {
     Ok(walk)
 }
 
+/// The book in a folder, in each format it's in. Folders in it aren't looked into.
+pub fn folder(path: &Path) -> Vec<Found> {
+    let mut walk = Walk::default();
+    walk.folder(path.to_owned(), DEEPEST);
+    walk.found
+}
+
 /// The extras named like a file.
 fn beside(file: &Path, extras: &[PathBuf]) -> Vec<PathBuf> {
     extras

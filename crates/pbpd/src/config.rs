@@ -26,6 +26,9 @@ pub struct Config {
     /// Seconds between looking for new books.
     #[serde(default = "scan_interval")]
     pub scan_interval: u64,
+    /// The library admins can add books to from their devices. None when left out,
+    /// and the server then never writes to any.
+    pub uploads: Option<String>,
     /// Whether new devices can ask to pair.
     #[serde(default = "yes")]
     pub pairing: bool,
@@ -90,6 +93,11 @@ impl Config {
             if let Some((other, _)) = config.libraries.iter().find(inside) {
                 bail!("library {name} is inside library {other}");
             }
+        }
+        if let Some(name) = &config.uploads
+            && !config.libraries.contains_key(name)
+        {
+            bail!("uploads is for library {name:?}, which there isn't");
         }
         for name in config.users.keys() {
             let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
@@ -157,6 +165,7 @@ mod tests {
             "scan_interval = 1\n[libraries]\na = '/b'",
             "audible_region = 'xx'\n[libraries]\na = '/b'",
             "[libraries]\na = '/b'\n[users.'a b']",
+            "uploads = 'b'\n[libraries]\na = '/b'",
             "nope = 1\n[libraries]\na = '/b'",
         ] {
             assert!(Config::parse(bad).is_err(), "{bad}");
