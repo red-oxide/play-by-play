@@ -93,7 +93,7 @@ async fn run_import(
     Body(body): Body<Import>,
 ) -> Result<Json<ImportReport>, Error> {
     let worker = app.clone();
-    let work = move || import::run(&mut worker.db(), &body, Timestamp::now());
+    let work = move || import::run(|| worker.db(), &body, Timestamp::now());
     let results = tokio::task::spawn_blocking(work).await??;
     app.announce();
     Ok(Json(results))

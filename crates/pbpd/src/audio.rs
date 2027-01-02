@@ -3,7 +3,12 @@
 
 //! Reads audio files: length, tags, chapters and the cover.
 
-use std::{collections::HashMap, path::Path, time::Duration};
+use std::{
+    collections::HashMap,
+    io::{BufReader, Read, Seek},
+    path::Path,
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use lofty::{
@@ -12,12 +17,16 @@ use lofty::{
     flac::FlacFile,
     mpeg::MpegFile,
     ogg::{OggPictureStorage, OpusFile, VorbisFile, tag::VorbisComments},
+    probe::Probe,
 };
 
 use crate::{
     details::{self, isbn, people, plain_text, year},
     model::{Chapter, Details, Series},
 };
+
+/// The most chapters to keep.
+pub const MOST_CHAPTERS: usize = 10_000;
 
 /// The type of an audio file by its extension; None for anything else.
 pub fn mime(path: &Path) -> Option<&'static str> {
@@ -157,13 +166,15 @@ fn seconds(duration: Duration) -> f64 {
 }
 
 /// Reads everything about a file but its sound.
-pub fn read(path: &Path) -> Result<Info> {
-    let mut info = match extension(path).as_str() {
-        "m4b" | "m4a" | "mp4" => read_mp4(path),
-        "mp3" => read_mp3(path),
-        "flac" | "ogg" | "oga" | "opus" => read_vorbis(path),
+/// `extension` says what it is.
+pub fn read(file: impl Read + Seek, extension: &str) -> Result<Info> {
+    let mut file = BufReader::new(file);
+    let mut info = match extension {
+        "m4b" | "m4a" | "mp4" => read_mp4(&mut file),
+        "mp3" => read_mp3(&mut file),
+        "flac" | "ogg" | "oga" | "opus" => read_vorbis(&mut file, extension),
         _ => {
-            let file = lofty::read_from_path(path)?;
+            let file = Probe::new(&mut file).guess_file_type()?.read()?;
             Ok(Info {
                 duration: seconds(file.properties().duration()),
                 ..Info::default()
@@ -171,21 +182,23 @@ pub fn read(path: &Path) -> Result<Info> {
         }
     }?;
     let duration = info.duration;
-    info.chapters.retain(|c| c.start < duration);
+    info.chapters.retain(|c| (0.0..duration).contains(&c.start));
+    info.chapters.truncate(MOST_CHAPTERS);
     info.chapters.sort_by(|a, b| a.start.total_cmp(&b.start));
-    if duration <= 0.0 {
-        anyhow::bail!("it has no sound");
+    // A hundred days: a length that's wrong would put every place out.
+    if !(duration > 0.0 && duration < 8_640_000.0) {
+        anyhow::bail!("it has no sound, or its length can't be read");
     }
     Ok(info)
 }
 
-fn read_mp4(path: &Path) -> Result<Info> {
+fn read_mp4(file: &mut (impl Read + Seek)) -> Result<Info> {
     // Only whether there is a cover matters here, not the image.
     let config = mp4ameta::ReadConfig {
         read_image_data: false,
         ..mp4ameta::ReadConfig::DEFAULT
     };
-    let file = mp4ameta::Tag::read_with_path(path, &config)?;
+    let file = mp4ameta::Tag::read_with(file, &config)?;
     let mut tags = Tags::default();
     for (ident, text) in file.userdata.strings() {
         let key = ident.to_string();
@@ -214,15 +227,15 @@ fn read_mp4(path: &Path) -> Result<Info> {
     })
 }
 
-fn read_mp3(path: &Path) -> Result<Info> {
+fn read_mp3(mut file: &mut (impl Read + Seek)) -> Result<Info> {
     let options = ParseOptions::new().read_tags(false);
-    let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
     let sound = MpegFile::read_from(&mut file, options)?;
     let mut info = Info {
         duration: seconds(sound.properties().duration()),
         ..Info::default()
     };
-    let tag = match id3::Tag::read_from_path(path) {
+    file.rewind()?;
+    let tag = match id3::Tag::read_from2(&mut file) {
         Ok(tag) => tag,
         Err(e) if matches!(e.kind, id3::ErrorKind::NoTag) => return Ok(info),
         // What could be read before the damage is still good.
@@ -266,9 +279,8 @@ fn clock(text: &str) -> Option<f64> {
     Some(total)
 }
 
-fn read_vorbis(path: &Path) -> Result<Info> {
+fn read_vorbis(file: &mut (impl Read + Seek), extension: &str) -> Result<Info> {
     let options = ParseOptions::new();
-    let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
     let mut info = Info::default();
     let mut comments = |comments: &VorbisComments| {
         for (key, value) in comments.items() {
@@ -276,9 +288,9 @@ fn read_vorbis(path: &Path) -> Result<Info> {
         }
         info.has_cover |= !comments.pictures().is_empty();
     };
-    let duration = match extension(path).as_str() {
+    let duration = match extension {
         "flac" => {
-            let flac = FlacFile::read_from(&mut file, options)?;
+            let flac = FlacFile::read_from(file, options)?;
             if let Some(found) = flac.vorbis_comments() {
                 comments(found);
             }
@@ -286,19 +298,19 @@ fn read_vorbis(path: &Path) -> Result<Info> {
             flac.properties().duration()
         }
         "opus" => {
-            let opus = OpusFile::read_from(&mut file, options)?;
+            let opus = OpusFile::read_from(file, options)?;
             comments(opus.vorbis_comments());
             opus.properties().duration()
         }
         // An .ogg can hold either.
-        _ => match VorbisFile::read_from(&mut file, options) {
+        _ => match VorbisFile::read_from(file, options) {
             Ok(vorbis) => {
                 comments(vorbis.vorbis_comments());
                 vorbis.properties().duration()
             }
             Err(_) => {
-                std::io::Seek::rewind(&mut file)?;
-                let opus = OpusFile::read_from(&mut file, options)?;
+                file.rewind()?;
+                let opus = OpusFile::read_from(file, options)?;
                 comments(opus.vorbis_comments());
                 opus.properties().duration()
             }
@@ -322,21 +334,22 @@ fn read_vorbis(path: &Path) -> Result<Info> {
 }
 
 /// The cover inside a file.
-pub fn cover(path: &Path) -> Result<Vec<u8>> {
-    let image = match extension(path).as_str() {
+pub fn cover(file: impl Read + Seek, extension: &str) -> Result<Vec<u8>> {
+    let mut file = BufReader::new(file);
+    let image = match extension {
         "m4b" | "m4a" | "mp4" => {
-            let file = mp4ameta::Tag::read_from_path(path)?;
+            let file = mp4ameta::Tag::read_from(&mut file)?;
             file.userdata.artwork().map(|image| image.data.to_vec())
         }
         "mp3" => {
-            let tag = id3::Tag::read_from_path(path)?;
+            let tag = id3::Tag::read_from2(&mut file)?;
             let front = tag
                 .pictures()
                 .find(|p| p.picture_type == id3::frame::PictureType::CoverFront);
             front.or(tag.pictures().next()).map(|p| p.data.clone())
         }
         _ => {
-            let file = lofty::read_from_path(path)?;
+            let file = Probe::new(&mut file).guess_file_type()?.read()?;
             let mut pictures = file.tags().iter().flat_map(|t| t.pictures());
             pictures.next().map(|p| p.data().to_vec())
         }

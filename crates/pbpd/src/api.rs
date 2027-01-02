@@ -3,7 +3,13 @@
 
 //! The HTTP API. `docs/openapi.json` describes it, made from this.
 
-use std::{convert::Infallible, io::ErrorKind, sync::Arc};
+use std::{
+    convert::Infallible,
+    io::ErrorKind,
+    net::IpAddr,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use axum::{
     Extension, Json, Router,
@@ -12,7 +18,7 @@ use axum::{
         DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State,
         rejection::JsonRejection,
     },
-    http::{HeaderMap, Method, StatusCode, header, request::Parts},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response, Sse, sse},
 };
@@ -20,19 +26,25 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::AsyncWriteExt;
 use tokio_stream::{Stream, StreamExt, wrappers::WatchStream};
-use tower_http::{compression::CompressionLayer, services::ServeFile};
-use tracing::error;
+use tower_http::{
+    compression::CompressionLayer, services::ServeFile, timeout::RequestBodyTimeoutLayer,
+};
+use tracing::{error, warn};
 use utoipa::{IntoParams, ToSchema};
-use utoipa_axum::{router::OpenApiRouter, routes};
+use utoipa_axum::{
+    router::{OpenApiRouter, UtoipaMethodRouterExt},
+    routes,
+};
 use uuid::Uuid;
 
 use crate::{
     app::App,
     browse::{self, Filter, Statuses},
-    db::{Answer, Refusal},
+    db::{Answer, CoverAt, Refusal},
     lookup::LARGEST_COVER,
     model::*,
     pairing::{self, Poll},
+    server::Peer,
     uploads::Uploads,
 };
 
@@ -149,7 +161,7 @@ async fn authenticate(State(app): Shared, mut request: Request, next: Next) -> R
     let refused = || {
         let mut response =
             Error::new(StatusCode::UNAUTHORIZED, "this needs a device's token").into_response();
-        let bearer = header::HeaderValue::from_static("Bearer");
+        let bearer = HeaderValue::from_static("Bearer");
         response
             .headers_mut()
             .insert(header::WWW_AUTHENTICATE, bearer);
@@ -174,6 +186,40 @@ async fn authenticate(State(app): Shared, mut request: Request, next: Next) -> R
         device,
     });
     next.run(request).await
+}
+
+/// Who's asking. Only what the nearest proxy added says so: the rest can be made up.
+fn client(behind_proxy: bool, peer: Option<IpAddr>, headers: &HeaderMap) -> Option<IpAddr> {
+    let forwarded = || {
+        let last = headers.get_all("x-forwarded-for").iter().next_back()?;
+        last.to_str().ok()?.rsplit(',').next()?.trim().parse().ok()
+    };
+    if behind_proxy {
+        forwarded().or(peer)
+    } else {
+        peer
+    }
+}
+
+/// For answers that don't say otherwise: nothing here is a page, and a book could
+/// have scripts in it.
+async fn harden(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    for (name, value) in [
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; sandbox; frame-ancestors 'none'",
+        ),
+        (header::REFERRER_POLICY, "no-referrer"),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
+    response
 }
 
 fn admin(user: &User) -> Result<()> {
@@ -201,7 +247,13 @@ async fn health(State(app): Shared) -> Result<&'static str> {
     (status = 403, body = ErrorBody, description = "Pairing is turned off"),
     (status = 429, body = ErrorBody, description = "Too many devices are waiting"),
 ))]
-async fn pair(State(app): Shared, Body(body): Body<PairRequest>) -> Result<Json<PairStart>> {
+async fn pair(
+    State(app): Shared,
+    peer: Option<Extension<Peer>>,
+    headers: HeaderMap,
+    Body(body): Body<PairRequest>,
+) -> Result<Json<PairStart>> {
+    let from = client(app.behind_proxy, peer.map(|p| p.0.0), &headers);
     if !app.pairing {
         return Err(Error::new(
             StatusCode::FORBIDDEN,
@@ -214,7 +266,7 @@ async fn pair(State(app): Shared, Body(body): Body<PairRequest>) -> Result<Json<
             "a device needs a name of 1 to 40 characters",
         )
     })?;
-    let start = app.pairings.start(name, now());
+    let start = app.pairings.start(name, from, now());
     start.map(Json).ok_or_else(|| {
         Error::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -503,12 +555,16 @@ async fn cover(
     Params(query): Params<CoverQuery>,
 ) -> Result<Response> {
     let (at, version) = app.db().cover(&id)?.ok_or_else(Error::not_found)?;
-    let read = move || app.covers.read(&at, &version, query.width);
+    let _few = app.resizing.acquire().await?;
+    let worker = app.clone();
+    let read = move || match &at {
+        CoverAt::File(path) if !worker.has(path) => Err(anyhow::anyhow!("it's gone")),
+        _ => worker.covers.read(&at, &version, query.width),
+    };
     let image = tokio::task::spawn_blocking(read).await?.map_err(|e| {
-        Error::new(
-            StatusCode::NOT_FOUND,
-            format!("its cover can't be read: {e:#}"),
-        )
+        // Could have the library's paths in it.
+        warn!("the cover of {id}: {e:#}");
+        Error::new(StatusCode::NOT_FOUND, "its cover can't be read")
     })?;
     let headers = [
         (header::CONTENT_TYPE, image.mime),
@@ -518,6 +574,7 @@ async fn cover(
 }
 
 async fn keep_cover(app: &Arc<App>, id: &str, bytes: Vec<u8>) -> Result<()> {
+    let _few = app.resizing.acquire().await?;
     let keeper = app.clone();
     let name = tokio::task::spawn_blocking(move || keeper.covers.keep(&bytes)).await?;
     let name = name.map_err(|e| Error::new(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")))?;
@@ -554,7 +611,7 @@ async fn reset_cover(
 }
 
 async fn send(
-    app: &App,
+    app: &Arc<App>,
     id: &str,
     format: Format,
     index: usize,
@@ -564,6 +621,10 @@ async fn send(
         .db()
         .file(id, format, index)?
         .ok_or_else(Error::not_found)?;
+    let (worker, file) = (app.clone(), path.clone());
+    if !tokio::task::spawn_blocking(move || worker.has(&file)).await? {
+        return Err(Error::not_found());
+    }
     // Answers ranges, and If-Modified-Since.
     let mut response = ServeFile::new(path)
         .try_call(request)
@@ -573,6 +634,9 @@ async fn send(
         response
             .headers_mut()
             .insert(header::CONTENT_TYPE, mime.parse()?);
+        // Kept by players that want to, after asking whether it's still the same.
+        let keep = HeaderValue::from_static("private, no-cache");
+        response.headers_mut().insert(header::CACHE_CONTROL, keep);
     } else if response.status() == StatusCode::NOT_FOUND {
         // Gone since the last scan.
         return Err(Error::not_found());
@@ -1115,6 +1179,11 @@ struct OffsetQuery {
     offset: u64,
 }
 
+/// The longest to wait for more of a body.
+const SILENCE: Duration = Duration::from_secs(60);
+/// The largest body, except for files.
+const LARGEST_BODY: usize = 1024 * 1024;
+
 /// Send a file, by its index, or the rest of one. What arrives is kept if it's cut
 /// off. Admins only.
 #[utoipa::path(put, path = "/uploads/{id}/files/{index}", tag = "uploads",
@@ -1144,7 +1213,8 @@ async fn upload_file(
     };
     let mut body = request.into_body().into_data_stream();
     // An error here is a connection that was lost.
-    while let Some(Ok(chunk)) = body.next().await {
+    // So is one that's silent: the file is locked until this ends.
+    while let Ok(Some(Ok(chunk))) = tokio::time::timeout(SILENCE, body.next()).await {
         let size = chunk.len() as u64;
         if size > left {
             file.set_len(query.offset).await?;
@@ -1225,8 +1295,9 @@ async fn events(State(app): Shared) -> Sse<impl Stream<Item = Result<sse::Event,
 
 /// This description.
 #[utoipa::path(get, path = "/openapi.json", tag = "server", responses((status = 200)))]
-async fn openapi() -> Json<utoipa::openapi::OpenApi> {
-    Json(spec())
+async fn openapi() -> impl IntoResponse {
+    static SPEC: LazyLock<String> = LazyLock::new(|| spec().to_json().unwrap_or_default());
+    ([(header::CONTENT_TYPE, "application/json")], SPEC.as_str())
 }
 
 fn public_routes() -> OpenApiRouter<Arc<App>> {
@@ -1234,6 +1305,9 @@ fn public_routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(pair))
         .routes(routes!(poll))
         .routes(routes!(openapi))
+        .layer(RequestBodyTimeoutLayer::new(SILENCE))
+        // A device's name.
+        .layer(DefaultBodyLimit::max(16 * 1024))
 }
 
 /// The routes that need to know who's asking.
@@ -1276,12 +1350,16 @@ fn user_routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(changes))
         .layer(CompressionLayer::new())
         // Not compressed: files are already, and events have to go out at once.
-        .routes(routes!(cover, set_cover, reset_cover))
+        .routes(routes!(cover, reset_cover))
+        .routes(routes!(set_cover).layer(DefaultBodyLimit::max(
+            usize::try_from(LARGEST_COVER).unwrap_or(usize::MAX),
+        )))
         .routes(routes!(audio))
         .routes(routes!(upload_file))
         .routes(routes!(text))
         .routes(routes!(events))
-        .layer(DefaultBodyLimit::max(LARGEST_COVER))
+        .layer(RequestBodyTimeoutLayer::new(SILENCE))
+        .layer(DefaultBodyLimit::max(LARGEST_BODY))
 }
 
 pub fn spec() -> utoipa::openapi::OpenApi {
@@ -1343,6 +1421,7 @@ pub fn router(app: &Arc<App>) -> Router {
         .split_for_parts();
     router
         .fallback(|| async { Error::not_found() })
+        .layer(middleware::from_fn(harden))
         .with_state(app.clone())
 }
 
@@ -1395,6 +1474,18 @@ mod tests {
             checked_in == current,
             "docs/openapi.json is out of date: run `just openapi`"
         );
+    }
+
+    #[test]
+    fn only_a_proxys_word_is_taken() {
+        let peer = Some(IpAddr::from([127, 0, 0, 1]));
+        let mut headers = HeaderMap::new();
+        assert_eq!(client(true, peer, &headers), peer);
+        headers.append("x-forwarded-for", "1.1.1.1, 2.2.2.2".parse().unwrap());
+        assert_eq!(client(false, peer, &headers), peer);
+        assert_eq!(client(true, peer, &headers), Some([2, 2, 2, 2].into()));
+        headers.append("x-forwarded-for", "3.3.3.3".parse().unwrap());
+        assert_eq!(client(true, peer, &headers), Some([3, 3, 3, 3].into()));
     }
 
     #[test]

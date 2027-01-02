@@ -15,7 +15,9 @@ use jiff::Timestamp;
 use pbpd::{
     audiobookshelf,
     control::{AddDevice, Backup, Shelves},
+    files,
     import::{Import, ImportReport},
+    lookup::LARGEST_COVER,
     model::*,
     organize::{self, Step},
 };
@@ -533,7 +535,8 @@ async fn import(server: &Server, database: &Path, users: &[String], dry_run: boo
 
 /// Sets a cover, unless it's the one the book has.
 async fn bring_cover(server: &Server, id: &str, path: &Path) -> Result<bool> {
-    let image = fs::read(path).with_context(|| path.display().to_string())?;
+    // The database says where it is, so it could be anything.
+    let image = files::read(path, LARGEST_COVER).with_context(|| path.display().to_string())?;
     let address = format!("/api/v1/books/{id}/cover");
     if let Ok(now) = server.send(server.ask(Method::GET, &address)).await
         && now.bytes().await? == image

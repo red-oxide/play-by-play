@@ -232,6 +232,17 @@ pub struct TextPlace {
     pub locator: Option<serde_json::Value>,
 }
 
+impl TextPlace {
+    /// Whether it's more than a place could need. These are kept, many times over.
+    pub fn is_too_long(&self) -> bool {
+        self.href.as_ref().is_some_and(|h| h.len() > 4096)
+            || self
+                .locator
+                .as_ref()
+                .is_some_and(|l| l.to_string().len() > 16 * 1024)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MatchedBy {

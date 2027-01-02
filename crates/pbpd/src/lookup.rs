@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, Response, StatusCode, redirect::Policy};
 use serde_json::Value;
 use url::Url;
 
@@ -16,8 +16,18 @@ use crate::{
     model::{Candidate, Chapter, Details, Series, Source},
 };
 
-/// The largest cover to download.
-pub const LARGEST_COVER: usize = 20 * 1024 * 1024;
+/// The largest cover to take, from anywhere.
+pub const LARGEST_COVER: u64 = 20 * 1024 * 1024;
+/// The largest answer to read from a service.
+const LARGEST_ANSWER: u64 = 8 * 1024 * 1024;
+/// Where covers come from, and what those pass on to. An answer could name any
+/// address otherwise, such as one only this machine can reach.
+const COVER_HOSTS: [&str; 4] = [
+    "media-amazon.com",
+    "ssl-images-amazon.com",
+    "openlibrary.org",
+    "archive.org",
+];
 
 /// The ending of Audible's address in a region.
 pub fn store(region: &str) -> Option<&'static str> {
@@ -49,6 +59,41 @@ pub struct Found {
     pub candidate: Candidate,
     /// With the length of the recording they're for, in seconds.
     pub chapters: Option<(f64, Vec<Chapter>)>,
+}
+
+/// Whether an address is at one of the hosts of covers, or under one.
+fn has_covers(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    url.scheme() == "https"
+        && COVER_HOSTS.iter().any(|known| {
+            host.strip_suffix(known)
+                .is_some_and(|under| under.is_empty() || under.ends_with('.'))
+        })
+}
+
+/// Follows redirects within a host, and between those of covers.
+fn redirects() -> Policy {
+    Policy::custom(|attempt| {
+        let same = attempt.previous().last().is_some_and(|last| {
+            last.host_str() == attempt.url().host_str() && last.scheme() == attempt.url().scheme()
+        });
+        if attempt.previous().len() > 5 || !(same || has_covers(attempt.url())) {
+            attempt.error("it was passed on to somewhere unexpected")
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
+async fn body(mut response: Response, most: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() as u64 > most {
+            bail!("the answer is too large");
+        }
+    }
+    Ok(bytes)
 }
 
 fn names(json: &Value) -> Vec<String> {
@@ -156,6 +201,7 @@ impl Lookup {
         Ok(Lookup {
             http: Client::builder()
                 .user_agent("play-by-play")
+                .redirect(redirects())
                 .timeout(Duration::from_secs(20))
                 .build()?,
             audible: format!("https://api.audible.{store}/").parse()?,
@@ -195,7 +241,9 @@ impl Lookup {
         let response = response
             .error_for_status()
             .with_context(|| format!("asking {host}"))?;
-        let json = response.json().await;
+        let json = body(response, LARGEST_ANSWER)
+            .await
+            .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?));
         Ok(Some(json.with_context(|| format!("the answer of {host}"))?))
     }
 
@@ -311,18 +359,11 @@ impl Lookup {
     pub async fn cover(&self, url: &str) -> Result<Vec<u8>> {
         let url: Url = url.parse()?;
         let ours = url.origin() == self.covers.origin();
-        if url.scheme() != "https" && !ours {
-            bail!("the cover isn't served over HTTPS");
+        if !ours && !has_covers(&url) {
+            bail!("the cover is somewhere unexpected");
         }
-        let mut response = self.http.get(url).send().await?.error_for_status()?;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            bytes.extend_from_slice(&chunk);
-            if bytes.len() > LARGEST_COVER {
-                bail!("the cover is too large");
-            }
-        }
-        Ok(bytes)
+        let response = self.http.get(url).send().await?.error_for_status()?;
+        body(response, LARGEST_COVER).await
     }
 }
 
@@ -364,6 +405,25 @@ mod tests {
             Some("https://covers.openlibrary.org/b/id/12-L.jpg")
         );
         assert_eq!(found.details.language, None);
+    }
+
+    #[tokio::test]
+    async fn covers_only_come_from_where_they_should() {
+        let lookup = Lookup::new("us").unwrap();
+        for url in [
+            "http://m.media-amazon.com/a.jpg",
+            "https://localhost/a.jpg",
+            "https://169.254.169.254/latest",
+            "https://media-amazon.com.example.org/a.jpg",
+            "https://notarchive.org/a.jpg",
+            "file:///etc/passwd",
+        ] {
+            let problem = lookup.cover(url).await.unwrap_err().to_string();
+            assert!(problem.contains("unexpected"), "{url}: {problem}");
+        }
+        assert!(has_covers(
+            &"https://ia800.us.archive.org/x".parse().unwrap()
+        ));
     }
 
     #[test]

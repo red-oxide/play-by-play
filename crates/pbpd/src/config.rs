@@ -32,6 +32,9 @@ pub struct Config {
     /// Whether new devices can ask to pair.
     #[serde(default = "yes")]
     pub pairing: bool,
+    /// Whether a proxy on the way adds the client's address to `X-Forwarded-For`.
+    #[serde(default)]
+    pub behind_proxy: bool,
     /// The Audible store to look books up in.
     #[serde(default = "region")]
     pub audible_region: String,

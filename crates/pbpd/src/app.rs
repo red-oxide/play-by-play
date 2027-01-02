@@ -5,23 +5,24 @@
 
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use jiff::Timestamp;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tracing::{error, warn};
 
 use crate::{
     config::{Config, UserConfig},
     covers::Covers,
     db::Db,
+    files,
     lookup::Lookup,
     pairing::Pairings,
-    scan,
+    scan, systemd,
     uploads::Uploads,
 };
 
@@ -31,6 +32,9 @@ pub struct App {
     pub lookup: Lookup,
     pub pairings: Pairings,
     pub pairing: bool,
+    pub behind_proxy: bool,
+    /// Held while a cover is read: large ones take a lot of memory.
+    pub resizing: Semaphore,
     pub users: BTreeMap<String, UserConfig>,
     pub libraries: BTreeMap<String, PathBuf>,
     /// None when they're off.
@@ -57,7 +61,12 @@ impl App {
     pub fn new(config: &Config) -> Result<App> {
         let state = config.state_dir();
         std::fs::create_dir_all(&state).with_context(|| format!("making {}", state.display()))?;
-        let mut db = Db::open(&state.join("play-by-play.db"))?;
+        Self::with(config, Db::open(&state.join("play-by-play.db"))?)
+    }
+
+    /// One that keeps its data in this database.
+    pub fn with(config: &Config, mut db: Db) -> Result<App> {
+        let state = config.state_dir();
         let libraries: Vec<&str> = config.libraries.keys().map(String::as_str).collect();
         db.keep_libraries(&libraries)?;
         let seq = db.seq()?;
@@ -67,6 +76,8 @@ impl App {
             lookup: Lookup::new(&config.audible_region)?,
             pairings: Pairings::default(),
             pairing: config.pairing,
+            behind_proxy: config.behind_proxy,
+            resizing: Semaphore::new(2),
             users: config.users.clone(),
             libraries: config.libraries.clone(),
             uploads: config
@@ -85,6 +96,27 @@ impl App {
     pub fn db(&self) -> MutexGuard<'_, Db> {
         // A panic leaves no half-done change: SQLite rolls the transaction back.
         self.db.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether a file is still a regular one in a library: someone could have put a
+    /// link in its place since the last scan.
+    pub fn has(&self, path: &Path) -> bool {
+        path.symlink_metadata().is_ok_and(|m| m.is_file())
+            && self
+                .libraries
+                .values()
+                .any(|root| path.starts_with(root) && files::is_inside(path, root))
+    }
+
+    /// Deletes what was given up on or isn't needed any more.
+    fn tidy(&self) -> Result<()> {
+        if let Some(uploads) = &self.uploads {
+            uploads.clean();
+        }
+        // Before the covers are listed: one being set now is too new to go.
+        let in_use = self.db().covers_in_use()?;
+        self.covers.tidy(&in_use);
+        Ok(())
     }
 
     pub fn scans(&self) -> MutexGuard<'_, Scans> {
@@ -153,12 +185,10 @@ impl App {
             return;
         }
         self.scans().scanning = true;
-        if self.uploads.is_some() {
-            let app = self.clone();
-            let clean = move || app.uploads.as_ref().map(Uploads::clean);
-            if let Err(e) = tokio::task::spawn_blocking(clean).await {
-                error!("{e}");
-            }
+        let app = self.clone();
+        let tidied = tokio::task::spawn_blocking(move || app.tidy()).await;
+        if let Err(e) = tidied.map_err(Into::into).flatten() {
+            error!("tidying up: {e:#}");
         }
         let mut problems = Vec::new();
         for (name, root) in self.libraries.clone() {
@@ -174,6 +204,11 @@ impl App {
             }
             self.announce();
         }
+        let books = self.db().books().map_or(0, |b| b.len());
+        systemd::status(&match problems.len() {
+            0 => format!("{books} books"),
+            n => format!("{books} books, {n} problems in the last scan"),
+        });
         let mut scans = self.scans();
         scans.scanning = false;
         scans.ended = Some(Timestamp::now());

@@ -104,6 +104,10 @@ fn check(editions: &Editions, update: &AnnotationUpdate) -> Result<f64, &'static
     if long(&update.quote, LONGEST) || long(&update.note, LONGEST) || long(&update.color, 32) {
         return Err("its quote, note or color is too long");
     }
+    let places = [&update.text, &update.end_text];
+    if places.into_iter().flatten().any(TextPlace::is_too_long) {
+        return Err("its place's href or locator is too long");
+    }
     let start = fraction(editions, update.audio, update.text.as_ref())?;
     let has_end = update.end_audio.is_some() || update.end_text.is_some();
     match update.kind {

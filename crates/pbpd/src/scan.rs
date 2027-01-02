@@ -11,6 +11,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{Read, Seek, SeekFrom},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -22,7 +23,7 @@ use tracing::{info, warn};
 use crate::{
     audio,
     db::{Db, Known},
-    details, epub,
+    details, epub, files,
     model::{Chapter, Cover, Details, File, Format, Scanned},
 };
 
@@ -262,7 +263,7 @@ pub fn fingerprint(found: &Found) -> Result<String> {
     files.sort_by(|a, b| details::natural(&a.to_string_lossy(), &b.to_string_lossy()));
     let mut hash = Sha256::new();
     hash.update(format!("{} {}", found.format.name(), files.len()));
-    let mut file = fs::File::open(&files[0])?;
+    let mut file = files::open(&files[0])?;
     let size = file.metadata()?.len();
     hash.update(size.to_le_bytes());
     for start in [0, size.saturating_sub(SAMPLE)] {
@@ -275,7 +276,13 @@ pub fn fingerprint(found: &Found) -> Result<String> {
 }
 
 /// Reads a book's files.
+/// A parser that panics over a file is a problem with that file, not with the scan.
 pub fn read(root: &Path, found: &Found) -> Result<Scanned> {
+    let read = AssertUnwindSafe(|| read_files(root, found));
+    catch_unwind(read).unwrap_or_else(|_| anyhow::bail!("reading it failed; the log says where"))
+}
+
+fn read_files(root: &Path, found: &Found) -> Result<Scanned> {
     let mut scanned = match found.format {
         Format::Audio => read_audio(found)?,
         Format::Text => read_text(found)?,
@@ -283,13 +290,13 @@ pub fn read(root: &Path, found: &Found) -> Result<Scanned> {
     let extra = |wanted: &dyn Fn(&Path) -> bool| found.extras.iter().find(|e| wanted(e));
     let mut said = Details::default();
     if let Some(json) = extra(&|e| e.ends_with("metadata.json")) {
-        said = fs::read_to_string(json)
+        said = text(json)
             .ok()
             .and_then(|t| details::from_json(&t))
             .unwrap_or_default();
     }
     if let Some(opf) = extra(&|e| audio::extension(e) == "opf") {
-        match fs::read_to_string(opf)
+        match text(opf)
             .map_err(Into::into)
             .and_then(|t| epub::from_opf(&t))
         {
@@ -300,7 +307,7 @@ pub fn read(root: &Path, found: &Found) -> Result<Scanned> {
     let relative = found.path.strip_prefix(root).unwrap_or(&found.path);
     let is_file = found.files.contains(&found.path);
     let folders = details::from_path(relative, is_file);
-    let without = said.or(scanned.details);
+    let without = said.or(scanned.details).within_reason();
     scanned.details = without.clone().or(folders);
     scanned.from_folders = scanned.details.beyond(&without);
 
@@ -316,6 +323,12 @@ pub fn read(root: &Path, found: &Found) -> Result<Scanned> {
         cover.version = found.stamp[..12].to_owned();
     }
     Ok(scanned)
+}
+
+/// A file of metadata next to a book.
+fn text(path: &Path) -> std::io::Result<String> {
+    let bytes = files::read(path, 8 * 1024 * 1024)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn file(path: &Path) -> Result<File> {
@@ -336,7 +349,8 @@ fn read_audio(found: &Found) -> Result<Scanned> {
     let mut parts = Vec::new();
     for path in &found.files {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let info = audio::read(path).with_context(|| name.into_owned())?;
+        let info = audio::read(files::open(path)?, &audio::extension(path))
+            .with_context(|| name.into_owned())?;
         parts.push((file(path)?, info));
     }
     parts.sort_by(|(a, _), (b, _)| {
@@ -389,7 +403,7 @@ fn read_text(found: &Found) -> Result<Scanned> {
         ..Scanned::default()
     };
     if audio::extension(path) == "epub" {
-        let book = epub::read(path)?;
+        let book = epub::read(files::open(path)?)?;
         scanned.details = book.details;
         scanned.text = Some(book.index);
         scanned.cover = book.has_cover.then(|| Cover {

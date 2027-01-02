@@ -4,16 +4,18 @@
 //! Finds, checks and resizes covers.
 
 use std::{
+    collections::HashSet,
     fs,
     io::Cursor,
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, bail};
 use image::{DynamicImage, ImageFormat, ImageReader, Limits, codecs::jpeg::JpegEncoder};
 use sha2::{Digest, Sha256};
 
-use crate::{audio, db::CoverAt, epub, scan::hex};
+use crate::{audio, db::CoverAt, epub, files, lookup::LARGEST_COVER, scan::hex};
 
 /// The widths covers are resized to. Others get the next larger one.
 pub const WIDTHS: [u32; 3] = [200, 400, 800];
@@ -30,6 +32,9 @@ pub struct Image {
     pub mime: &'static str,
 }
 
+/// How long a resized cover is kept. Making it again is quick.
+const KEPT: Duration = Duration::from_secs(60 * 24 * 60 * 60);
+
 fn kind(bytes: &[u8]) -> Result<ImageFormat> {
     match image::guess_format(bytes)? {
         kind @ (ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP) => Ok(kind),
@@ -37,13 +42,14 @@ fn kind(bytes: &[u8]) -> Result<ImageFormat> {
     }
 }
 
-fn decode(bytes: &[u8]) -> Result<DynamicImage> {
+/// Reads an image, of whatever size it can be without using up the memory.
+pub fn decode(bytes: &[u8]) -> Result<DynamicImage> {
     let mut reader = ImageReader::with_format(Cursor::new(bytes), kind(bytes)?);
     // A small file can claim to be huge.
     let mut limits = Limits::default();
-    limits.max_image_width = Some(12_000);
-    limits.max_image_height = Some(12_000);
-    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits.max_image_width = Some(8_000);
+    limits.max_image_height = Some(8_000);
+    limits.max_alloc = Some(200 * 1024 * 1024);
     reader.limits(limits);
     Ok(reader.decode()?)
 }
@@ -65,21 +71,46 @@ impl Covers {
         decode(bytes)?;
         let name = hex(&Sha256::digest(bytes))[..32].to_owned();
         let path = self.set.join(&name);
-        if !path.exists() {
-            let part = self.set.join(format!("{name}.part"));
-            fs::write(&part, bytes)?;
-            fs::rename(part, path)?;
-        }
+        // Also when it's there, so that it's a new one again to `tidy`.
+        let part = self
+            .set
+            .join(format!("{name}.{}.part", uuid::Uuid::new_v4()));
+        fs::write(&part, bytes)?;
+        fs::rename(part, path)?;
         Ok(name)
+    }
+
+    /// Deletes what nobody needs: resized covers from long ago, which are often of
+    /// older versions, and those that were set once, and aren't `in_use`.
+    pub fn tidy(&self, in_use: &HashSet<String>) {
+        for folder in [&self.cache, &self.set] {
+            for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+                let made = entry.metadata().and_then(|m| m.modified()).ok();
+                let age = made.and_then(|m| SystemTime::now().duration_since(m).ok());
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let used = folder == &self.set && in_use.contains(&name);
+                if !used && age.is_some_and(|age| age > KEPT) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
     }
 
     /// Reads a cover, resized if a width is given.
     pub fn read(&self, at: &CoverAt, version: &str, width: Option<u32>) -> Result<Image> {
-        let original = || match at {
-            CoverAt::Set(name) => Ok(fs::read(self.set.join(name))?),
-            CoverAt::File(path) if audio::extension(path) == "epub" => epub::cover(path),
-            CoverAt::File(path) if audio::mime(path).is_some() => audio::cover(path),
-            CoverAt::File(path) => Ok(fs::read(path)?),
+        let original = || -> Result<Vec<u8>> {
+            let path = match at {
+                CoverAt::Set(name) => return Ok(files::read(&self.set.join(name), LARGEST_COVER)?),
+                CoverAt::File(path) => path,
+            };
+            let extension = audio::extension(path);
+            if extension == "epub" {
+                epub::cover(files::open(path)?)
+            } else if audio::mime(path).is_some() {
+                audio::cover(files::open(path)?, &extension)
+            } else {
+                Ok(files::read(path, LARGEST_COVER)?)
+            }
         };
         let Some(width) = width else {
             let bytes = original()?;
@@ -148,6 +179,21 @@ pub mod tests {
             let small = decode(&small.bytes).unwrap();
             assert_eq!((small.width(), small.height()), (400, 600));
         }
+        // Long after, the cached one goes, and the set one once nothing has it.
+        let old = SystemTime::now() - KEPT - Duration::from_secs(1);
+        for path in ["cache", "state/covers"] {
+            for entry in fs::read_dir(folder.path().join(path)).unwrap() {
+                let file = fs::File::options().write(true).open(entry.unwrap().path());
+                file.unwrap().set_modified(old).unwrap();
+            }
+        }
+        covers.tidy(&[name.clone()].into());
+        let cached = fs::read_dir(folder.path().join("cache")).unwrap();
+        assert_eq!(cached.count(), 0);
+        assert!(covers.read(&at, &name, None).is_ok());
+        covers.tidy(&HashSet::new());
+        assert!(covers.read(&at, &name, None).is_err());
+        assert!(covers.keep(&png(9000, 1)).is_err());
         assert!(covers.keep(b"not an image").is_err());
         assert!(covers.keep(b"GIF89a").is_err());
     }

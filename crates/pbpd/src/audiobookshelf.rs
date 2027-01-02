@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
-use rusqlite::{Connection, OpenFlags, Row};
+use rusqlite::{Connection, OpenFlags, Row, config::DbConfig};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -105,6 +105,16 @@ fn details(row: &Row) -> rusqlite::Result<Details> {
 pub fn read(database: &Path) -> Result<Library> {
     let copy = Copy::of(database)?;
     let db = Connection::open_with_flags(copy.0.join("db"), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    // `pbp` is root, and the database another service's: nothing in its schema gets to
+    // run anything.
+    for (setting, on) in [
+        (DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true),
+        (DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false),
+        (DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false),
+        (DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false),
+    ] {
+        db.set_db_config(setting, on)?;
+    }
     let check: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
     if check != "ok" {
         bail!("the copy of the database is damaged: stop Audiobookshelf and try again");

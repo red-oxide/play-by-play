@@ -1006,3 +1006,152 @@ async fn old_backups_are_deleted() {
     }
     assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
 }
+
+/// What one person, or a stranger, can't do to everyone else.
+#[tokio::test]
+async fn nobody_can_send_more_than_makes_sense() {
+    let server = Server::new().await;
+    let id = server.id("emma").await;
+    let anna = &server.anna;
+    let big = "x".repeat(20_000);
+    let progress = format!("/books/{id}/progress");
+    let place = json!({"text": {"total": 0.5, "locator": {"x": big}}});
+    let (status, _) = server.ask(anna, "PUT", &progress, place).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let mark = json!({"book": id, "kind": "bookmark", "text": {"total": 0.5, "locator": big}});
+    let address = format!("/annotations/{}", uuid::Uuid::new_v4());
+    let (status, _) = server.ask(anna, "PUT", &address, mark).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let list = json!({"name": "a", "books": vec![&id; 6000]});
+    let address = format!("/collections/{}", uuid::Uuid::new_v4());
+    let (status, _) = server.ask(anna, "PUT", &address, list).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    // And nothing is read that's larger than any of these should be.
+    let huge = json!({"text": {"total": 0.5, "locator": "x".repeat(2 << 20)}});
+    let (status, _) = server.ask(anna, "PUT", &progress, huge).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let title = json!({"title": "x".repeat(5000)});
+    let (status, _) = server
+        .ask(&server.chris, "PATCH", &format!("/books/{id}"), title)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn places_matched_by_hand_dont_pile_up() {
+    let server = Server::new().await;
+    let id = server.id("dracula").await;
+    for second in 0..120 {
+        let place =
+            json!({"audio": f64::from(second), "text": {"total": f64::from(second) / 400.0}});
+        let (status, _) = server
+            .ask(&server.anna, "POST", &format!("/books/{id}/places"), place)
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    let database = server.folder.path().join("state/play-by-play.db");
+    let database = rusqlite::Connection::open(database).unwrap();
+    let kept: i64 = database
+        .query_row("SELECT count(*) FROM places", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, 100);
+}
+
+#[tokio::test]
+async fn a_link_put_where_a_book_was_isnt_followed() {
+    let server = Server::new().await;
+    let (emma, dracula) = (server.id("emma").await, server.id("dracula").await);
+    let outside = server.folder.path().join("state/play-by-play.db");
+    let book = server.folder.path().join("Books/new/emma.epub");
+    fs::remove_file(&book).unwrap();
+    std::os::unix::fs::symlink(&outside, &book).unwrap();
+    let (status, _) = server
+        .ask(
+            &server.anna,
+            "GET",
+            &format!("/books/{emma}/text"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Nor one a folder further up.
+    let stoker = server.folder.path().join("Books/Bram Stoker");
+    let elsewhere = server.folder.path().join("elsewhere");
+    fs::rename(&stoker, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &stoker).unwrap();
+    for part in ["audio/0", "cover"] {
+        let address = format!("/books/{dracula}/{part}");
+        let (status, _) = server.ask(&server.anna, "GET", &address, Value::Null).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{part}");
+    }
+}
+
+#[tokio::test]
+async fn answers_cant_be_used_as_pages() {
+    let server = Server::new().await;
+    let id = server.id("emma").await;
+    for (path, kept) in [
+        ("/health".to_owned(), "no-store"),
+        ("/nowhere".to_owned(), "no-store"),
+        ("/api/v1/books".to_owned(), "no-store"),
+        (format!("/api/v1/books/{id}/text"), "private, no-cache"),
+    ] {
+        let request = Request::get(&path)
+            .header(header::AUTHORIZATION, format!("Bearer {}", server.anna))
+            .body(Body::empty());
+        let response = server.send(request.unwrap()).await;
+        let header = |name| response.headers()[name].to_str().unwrap().to_owned();
+        assert_eq!(header(header::X_CONTENT_TYPE_OPTIONS), "nosniff", "{path}");
+        assert!(
+            header(header::CONTENT_SECURITY_POLICY).contains("sandbox"),
+            "{path}"
+        );
+        assert_eq!(header(header::CACHE_CONTROL), kept, "{path}");
+    }
+}
+
+/// Every route, as nobody, as someone who isn't an admin, and with nonsense.
+#[tokio::test]
+async fn every_route_checks_who_asks() {
+    let server = Server::new().await;
+    let spec = serde_json::to_value(api::spec()).unwrap();
+    let id = server.id("emma").await;
+    let mut admins = 0;
+    for (path, operations) in spec["paths"].as_object().unwrap() {
+        let public = path == "/health"
+            || path.contains("/pair") && !path.contains("/pairings")
+            || path.contains("openapi");
+        let Some(path) = path
+            .strip_prefix("/api/v1")
+            .filter(|p| !public && *p != "/events")
+        else {
+            continue;
+        };
+        let real = path
+            .replace("{id}", &id)
+            .replace("{index}", "0")
+            .replace("{code}", "ABC-DEF");
+        for (method, operation) in operations.as_object().unwrap() {
+            let method = method.to_uppercase();
+            for token in ["", "nonsense", &"0".repeat(64)] {
+                let (status, _) = server.ask(token, &method, &real, json!({})).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+            }
+            let words = format!("{} {}", operation["summary"], operation["description"]);
+            if words.contains("Admins only") {
+                admins += 1;
+                let body = match real.rsplit('/').next().unwrap() {
+                    "chapters" => json!([]),
+                    "merge" => json!({"other": id}),
+                    "match" => json!({"source": "audible", "id": "B000000000"}),
+                    "uploads" => json!({"files": []}),
+                    _ => json!({}),
+                };
+                let (status, answer) = server.ask(&server.anna, &method, &real, body).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {answer}");
+            }
+        }
+    }
+    assert!(admins >= 20, "only {admins} routes are for admins");
+}

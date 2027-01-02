@@ -3,18 +3,13 @@
 
 //! Runs the server.
 
-use std::{io::IsTerminal, path::PathBuf, sync::Arc};
+use std::{io::IsTerminal, path::PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::Parser;
-use pbpd::{api, app::App, config::Config, control};
-use sd_notify::NotifyState;
-use tokio::{
-    net::TcpListener,
-    signal::unix::{SignalKind, signal},
-};
-use tracing::{info, warn};
-use tracing_subscriber::EnvFilter;
+use pbpd::{config::Config, server::Server, systemd};
+use tokio::signal::unix::{SignalKind, signal};
+use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 /// An audiobook and ebook server that keeps one place in both.
 #[derive(Parser)]
@@ -28,34 +23,33 @@ struct Args {
     check: bool,
 }
 
-/// Tells systemd, when it started this.
-fn notify(state: NotifyState) {
-    if let Err(problem) = sd_notify::notify(&[state]) {
-        warn!("sd_notify: {problem}");
-    }
-}
-
-async fn stopped(app: Arc<App>) {
-    let mut terminate = signal(SignalKind::terminate()).expect("signals can be handled");
-    tokio::select! {
-        _ = terminate.recv() => {}
-        _ = tokio::signal::ctrl_c() => {}
-    }
-    notify(NotifyState::Stopping);
-    app.stop();
-}
-
-#[tokio::main]
-async fn main() -> Result<()> {
+fn start_logging() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    if systemd::stderr_is_journal() {
+        match tracing_journald::layer() {
+            Ok(journal) => {
+                let journal = journal.with_syslog_identifier("pbpd".into());
+                tracing_subscriber::registry()
+                    .with(filter)
+                    .with(journal)
+                    .init();
+                return;
+            }
+            Err(e) => eprintln!("can't reach the journal, so logging to stderr: {e}"),
+        }
+    }
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .without_time()
         .with_ansi(std::io::stderr().is_terminal())
         .with_writer(std::io::stderr)
         .init();
+}
 
+#[tokio::main]
+async fn main() -> Result<()> {
     let args = Args::parse();
+    start_logging();
     let config = Config::load(&args.config)?;
     if args.check {
         println!(
@@ -65,24 +59,13 @@ async fn main() -> Result<()> {
         );
         return Ok(());
     }
-    let app = Arc::new(App::new(&config)?);
-    let socket = config.control_socket();
-    let control = control::bind(&socket)?;
-    let routes = control::router(&app, config.state_dir().join("backups"));
-    tokio::spawn(async move { axum::serve(control, routes).await });
-
-    let listener = TcpListener::bind(config.listen)
-        .await
-        .with_context(|| format!("listening on {}", config.listen))?;
-    info!("listening on {}", listener.local_addr()?);
-    if app.db().devices()?.is_empty() {
-        info!("no devices yet: pair one, then run `pbp approve`");
-    }
-    notify(NotifyState::Ready);
-    tokio::spawn(app.clone().keep_scanning());
-    axum::serve(listener, api::router(&app))
-        .with_graceful_shutdown(stopped(app))
-        .await?;
-    let _ = std::fs::remove_file(socket);
-    Ok(())
+    let mut terminate = signal(SignalKind::terminate())?;
+    let server = Server::start(&config, systemd::listener()?).await?;
+    let stop = async {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    };
+    server.run(stop).await
 }

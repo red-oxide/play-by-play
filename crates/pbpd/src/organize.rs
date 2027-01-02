@@ -22,7 +22,6 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{ErrorKind, Write},
-    os::unix::fs::{MetadataExt, PermissionsExt, chown},
     path::{Path, PathBuf},
 };
 
@@ -34,6 +33,7 @@ use crate::{
     audio,
     db::OnDisk,
     details::Edits,
+    files::Library,
     model::{Details, Format, Series},
 };
 
@@ -348,36 +348,27 @@ fn move_book(
     Ok(steps)
 }
 
-/// Makes a folder, and the ones above it, owned like the one they're in.
-fn make_folder(path: &Path) -> Result<()> {
-    if path.is_dir() {
-        return Ok(());
-    }
-    let parent = path.parent().context("no folder to make it in")?;
-    make_folder(parent)?;
-    let like = fs::metadata(parent)?;
-    fs::create_dir(path).with_context(|| format!("making {}", path.display()))?;
-    own_like(path, &like)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(like.mode() & 0o7777))?;
-    Ok(())
+/// The library a path is in.
+fn library<'a>(libraries: &'a [Library], path: &Path) -> Result<&'a Library> {
+    let found = libraries.iter().find(|l| l.has(path));
+    found.with_context(|| format!("{} isn't in a library", path.display()))
 }
 
-fn own_like(path: &Path, like: &fs::Metadata) -> Result<()> {
-    let now = fs::metadata(path)?;
-    if (now.uid(), now.gid()) != (like.uid(), like.gid()) {
-        chown(path, Some(like.uid()), Some(like.gid()))?;
-    }
-    Ok(())
+fn open_all(roots: &[PathBuf]) -> Result<Vec<Library>> {
+    let open =
+        |root: &PathBuf| Library::open(root).with_context(|| format!("opening {}", root.display()));
+    roots.iter().map(open).collect()
 }
 
 /// Takes the steps, writing each to `log` before it's taken, and removes folders
 /// this leaves empty. Stops at the first problem; the log says how far it got.
 pub fn apply(steps: &[Step], roots: &[PathBuf], log: &mut impl Write) -> Result<()> {
+    let libraries = open_all(roots)?;
     // A file may go where another one is now: first out of the way, then in.
     let (mut first, mut last) = (Vec::new(), Vec::new());
     for (n, step) in steps.iter().enumerate() {
         match step {
-            Step::Move { from, to } if to.symlink_metadata().is_ok() => {
+            Step::Move { from, to } if library(&libraries, to)?.exists(to)? => {
                 let aside = from.with_file_name(format!(".play-by-play-{n}"));
                 first.push(Step::Move {
                     from: from.clone(),
@@ -395,20 +386,18 @@ pub fn apply(steps: &[Step], roots: &[PathBuf], log: &mut impl Write) -> Result<
     first.extend(last);
     for step in &first {
         let (Step::Move { to, .. } | Step::Write { path: to, .. }) = step;
-        let folder = to.parent().context("no folder to put it in")?;
-        make_folder(folder)?;
-        if to.symlink_metadata().is_ok() {
+        let target = library(&libraries, to)?;
+        if target.exists(to)? {
             bail!("{} is there already", to.display());
         }
         serde_json::to_writer(&mut *log, step)?;
         writeln!(log)?;
         log.flush()?;
         match step {
-            Step::Write { text, .. } => {
-                fs::write(to, text).with_context(|| format!("writing {}", to.display()))?;
-                own_like(to, &fs::metadata(folder)?)?;
-            }
-            Step::Move { from, .. } => match fs::rename(from, to) {
+            Step::Write { text, .. } => target
+                .write_new(to, text)
+                .with_context(|| format!("writing {}", to.display()))?,
+            Step::Move { from, .. } => match target.take(library(&libraries, from)?, from, to) {
                 Err(e) if e.kind() == ErrorKind::CrossesDevices => bail!(
                     "{} is on another file system than {}, so it can't be renamed there. \
                      Organize each library on its own, or move the files yourself",
@@ -420,27 +409,17 @@ pub fn apply(steps: &[Step], roots: &[PathBuf], log: &mut impl Write) -> Result<
         }
     }
     for step in &first {
-        let Step::Move { from, .. } = step else {
-            continue;
-        };
-        remove_empty(from.parent(), roots);
+        if let Step::Move { from, .. } = step {
+            library(&libraries, from)?.tidy(from);
+        }
     }
     Ok(())
-}
-
-fn remove_empty(mut folder: Option<&Path>, roots: &[PathBuf]) {
-    while let Some(path) = folder.filter(|f| !roots.iter().any(|r| r == f)) {
-        // Fails when there's anything left in it, which is the point.
-        if fs::remove_dir(path).is_err() {
-            break;
-        }
-        folder = path.parent();
-    }
 }
 
 /// Takes back the steps in a log, the last one first. Returns how many files it
 /// moved back, and what it had to leave.
 pub fn undo(log: &str, roots: &[PathBuf]) -> Result<(usize, Vec<PathBuf>)> {
+    let libraries = open_all(roots)?;
     let (mut moved, mut left) = (0, Vec::new());
     let steps: Vec<Step> = log
         .lines()
@@ -450,23 +429,25 @@ pub fn undo(log: &str, roots: &[PathBuf]) -> Result<(usize, Vec<PathBuf>)> {
         match step {
             // Left alone once someone changed it.
             Step::Write { path, text } => {
-                if fs::read_to_string(&path).is_ok_and(|now| now == text) {
-                    fs::remove_file(&path)?;
-                    remove_empty(path.parent(), roots);
+                let library = library(&libraries, &path)?;
+                if library.exists(&path)? && library.delete_same(&path, &text)? {
+                    library.tidy(&path);
                 }
             }
             Step::Move { from, to } => {
-                if to.symlink_metadata().is_err() {
+                let (source, target) = (library(&libraries, &to)?, library(&libraries, &from)?);
+                if !source.exists(&to)? {
                     // The last one in the log may not have happened.
                     continue;
                 }
-                if from.symlink_metadata().is_ok() {
+                if target.exists(&from)? {
                     left.push(to);
                     continue;
                 }
-                make_folder(from.parent().context("no folder to put it in")?)?;
-                fs::rename(&to, &from).with_context(|| format!("moving {}", to.display()))?;
-                remove_empty(to.parent(), roots);
+                target
+                    .take(source, &to, &from)
+                    .with_context(|| format!("moving {}", to.display()))?;
+                source.tidy(&to);
                 moved += 1;
             }
         }
@@ -478,14 +459,14 @@ pub fn undo(log: &str, roots: &[PathBuf]) -> Result<(usize, Vec<PathBuf>)> {
 mod tests {
     use super::*;
 
-    struct Library {
+    struct Shelf {
         root: tempfile::TempDir,
         books: Vec<OnDisk>,
     }
 
-    impl Library {
-        fn new() -> Library {
-            Library {
+    impl Shelf {
+        fn new() -> Shelf {
+            Shelf {
                 root: tempfile::tempdir().unwrap(),
                 books: Vec::new(),
             }
@@ -587,7 +568,7 @@ mod tests {
 
     #[test]
     fn both_formats_end_up_in_one_folder_and_back() {
-        let mut library = Library::new();
+        let mut library = Shelf::new();
         let dracula = book("Bram Stoker", "Dracula");
         library.add(
             "1",
@@ -650,7 +631,7 @@ mod tests {
 
     #[test]
     fn a_library_in_order_stays_as_it_is() {
-        let mut library = Library::new();
+        let mut library = Shelf::new();
         library.add(
             "1",
             book("Jane Austen", "Emma"),
@@ -684,7 +665,7 @@ mod tests {
 
     #[test]
     fn authors_and_narrators_tell_books_apart() {
-        let mut library = Library::new();
+        let mut library = Shelf::new();
         let read_by = |details: Details, name: &str| Details {
             narrators: vec![name.into()],
             ..details
@@ -729,7 +710,7 @@ mod tests {
 
     #[test]
     fn nothing_is_overwritten() {
-        let mut library = Library::new();
+        let mut library = Shelf::new();
         library.add(
             "1",
             book("Jane Austen", "Emma"),
@@ -744,9 +725,25 @@ mod tests {
         assert!(plan.skipped[0].1.contains("is there already"));
     }
 
+    /// `pbp` is root, and others can often write to a library.
+    #[test]
+    fn a_link_in_the_library_leads_nowhere() {
+        let mut library = Shelf::new();
+        let outside = tempfile::tempdir().unwrap();
+        let dracula = book("Bram Stoker", "Dracula");
+        library.add("1", dracula, Format::Audio, "a.m4b", &["a.m4b"]);
+        std::os::unix::fs::symlink(outside.path(), library.path("Dracula")).unwrap();
+        let plan = library.plan();
+        assert!(apply(&plan.steps, &library.roots(), &mut Vec::new()).is_err());
+        let log = json!({"write": {"path": "/etc/passwd", "text": "x"}}).to_string();
+        assert!(undo(&log, &library.roots()).is_err());
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+        assert!(library.path("a.m4b").exists());
+    }
+
     #[test]
     fn files_can_trade_places_and_back() {
-        let mut library = Library::new();
+        let mut library = Shelf::new();
         library.add(
             "1",
             book("A", "Two"),

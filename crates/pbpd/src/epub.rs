@@ -6,9 +6,7 @@
 
 use std::{
     collections::HashMap,
-    fs::File,
-    io::{BufReader, Read},
-    path::Path,
+    io::{Read, Seek},
 };
 
 use anyhow::{Context, Result, bail};
@@ -17,6 +15,7 @@ use zip::ZipArchive;
 
 use crate::{
     details::{isbn, plain_text, year},
+    html::{self, Piece, unescape},
     model::{Details, Document, Heading, Series, TextIndex},
 };
 
@@ -25,6 +24,12 @@ use crate::{
 const LARGEST_FILE: u64 = 64 * 1024 * 1024;
 /// The most to read from all of them.
 const LARGEST_BOOK: u64 = 512 * 1024 * 1024;
+/// The largest package document or table of contents. These are parsed into trees.
+const LARGEST_XML: usize = 8 * 1024 * 1024;
+/// The most files to go through, and the most headings.
+const MOST: usize = 20_000;
+/// The most elements looked at for one piece of text, and the most of each kind.
+const MOST_NODES: usize = 2_000;
 
 pub struct Info {
     pub details: Details,
@@ -32,14 +37,14 @@ pub struct Info {
     pub has_cover: bool,
 }
 
-struct Epub {
-    zip: ZipArchive<BufReader<File>>,
+struct Epub<R> {
+    zip: ZipArchive<R>,
     left: u64,
 }
 
-impl Epub {
-    fn open(path: &Path) -> Result<Epub> {
-        let zip = ZipArchive::new(BufReader::new(File::open(path)?))?;
+impl<R: Read + Seek> Epub<R> {
+    fn open(file: R) -> Result<Epub<R>> {
+        let zip = ZipArchive::new(file)?;
         Ok(Epub {
             zip,
             left: LARGEST_BOOK,
@@ -103,9 +108,12 @@ fn with_entities(text: &str) -> String {
 }
 
 fn xml(text: &str) -> Result<Xml<'_>> {
+    if text.len() > LARGEST_XML {
+        bail!("its package or contents are too large");
+    }
     let options = ParsingOptions {
         allow_dtd: true,
-        nodes_limit: 5_000_000,
+        nodes_limit: 1_000_000,
         ..ParsingOptions::default()
     };
     Ok(Xml::parse_with_options(text, options)?)
@@ -164,6 +172,7 @@ fn element<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
 fn text_of(node: Node) -> String {
     let all: String = node
         .descendants()
+        .take(MOST_NODES)
         .filter(Node::is_text)
         .filter_map(|n| n.text())
         .collect();
@@ -184,18 +193,23 @@ fn package_details(package: &Xml) -> Details {
     let named = |name: &'static str| {
         let all = metadata
             .descendants()
-            .filter(move |n| n.tag_name().name() == name);
+            .filter(move |n| n.tag_name().name() == name)
+            .take(MOST_NODES);
         all.map(|n| (n, text_of(n)))
             .filter(|(_, text)| !text.is_empty())
     };
     // EPUB 3 says more about an element in others that point back at it.
+    let mut refinements: HashMap<(&str, &str), String> = HashMap::new();
+    for (node, text) in named("meta") {
+        if let Some(id) = node.attribute("refines").and_then(|r| r.strip_prefix('#'))
+            && let Some(property) = node.attribute("property")
+        {
+            refinements.entry((id, property)).or_insert(text);
+        }
+    }
     let refined = |node: Node, property: &str| {
-        let id = format!("#{}", node.attribute("id")?);
-        named("meta")
-            .find(|(n, _)| {
-                n.attribute("refines") == Some(&id) && n.attribute("property") == Some(property)
-            })
-            .map(|(_, text)| text)
+        let id = node.attribute("id")?;
+        refinements.get(&(id, property)).cloned()
     };
     let attribute = |node: Node, name: &str| {
         let mut attributes = node.attributes();
@@ -270,7 +284,7 @@ struct Package {
     text: String,
 }
 
-fn package(epub: &mut Epub) -> Result<Package> {
+fn package<R: Read + Seek>(epub: &mut Epub<R>) -> Result<Package> {
     let container = epub.text("META-INF/container.xml")?;
     let container = xml(&container)?;
     let name = element(container.root(), "rootfile")
@@ -323,67 +337,35 @@ impl Measure {
     }
 
     fn id(&mut self, id: &str) {
-        self.ids.entry(id.to_owned()).or_insert(self.length);
+        if !id.is_empty() {
+            self.ids.entry(id.to_owned()).or_insert(self.length);
+        }
     }
-}
-
-fn skipped(name: &str) -> bool {
-    matches!(name, "head" | "script" | "style" | "template")
 }
 
 fn measure(text: &str) -> Measure {
     let mut measure = Measure::default();
-    let tidy = with_entities(text);
-    if let Ok(document) = xml(&tidy) {
-        let skip = |n: &Node| n.ancestors().any(|a| skipped(a.tag_name().name()));
-        // Ancestors are only looked at when there's something to skip in the body.
-        let any = element(document.root(), "body")
-            .is_some_and(|b| b.descendants().any(|n| skipped(n.tag_name().name())));
-        let body = element(document.root(), "body").unwrap_or(document.root());
-        for node in body.descendants() {
-            if any && skip(&node) {
-                continue;
-            }
-            if node.is_text() {
-                measure.text(node.text().unwrap_or_default());
-            }
-            for name in ["id", "name"] {
-                if let Some(id) = node.attribute(name) {
-                    measure.id(id);
+    // The head has a title that isn't part of the text.
+    let mut in_head = false;
+    for piece in html::pieces(text) {
+        match piece {
+            Piece::Text(text) if !in_head => measure.text(&unescape(text)),
+            Piece::Open(tag) => {
+                in_head = match tag.name {
+                    name if name.eq_ignore_ascii_case("head") => !tag.empty,
+                    // Also when nobody closed the head.
+                    name if name.eq_ignore_ascii_case("body") => false,
+                    _ => in_head,
+                };
+                for (name, value) in tag.attributes() {
+                    if !in_head && matches!(name, "id" | "name" | "ID" | "NAME") {
+                        measure.id(&unescape(value));
+                    }
                 }
             }
+            Piece::Close(name) if name.eq_ignore_ascii_case("head") => in_head = false,
+            _ => {}
         }
-        return measure;
-    }
-    // Not well-formed: read it as browsers would.
-    let document = dom_query::Document::from(text);
-    let root = document.root();
-    let mut next = root.first_child();
-    while let Some(node) = next {
-        let name = node.node_name().unwrap_or_default();
-        if node.is_text() {
-            measure.text(&node.text());
-        }
-        for name in ["id", "name"] {
-            if let Some(id) = node.attr(name) {
-                measure.id(&id);
-            }
-        }
-        let child = if skipped(&name) {
-            None
-        } else {
-            node.first_child()
-        };
-        next = child.or_else(|| {
-            let mut up = Some(node);
-            while let Some(node) = up {
-                if let Some(sibling) = node.next_sibling() {
-                    return Some(sibling);
-                }
-                up = node.parent();
-            }
-            None
-        });
     }
     measure
 }
@@ -439,8 +421,8 @@ fn from_ncx(document: &Xml) -> Vec<Link> {
         .collect()
 }
 
-pub fn read(path: &Path) -> Result<Info> {
-    let mut epub = Epub::open(path)?;
+pub fn read(file: impl Read + Seek) -> Result<Info> {
+    let mut epub = Epub::open(file)?;
     let package = package(&mut epub)?;
     let opf = xml(&package.text)?;
     let items: HashMap<&str, Node> = opf
@@ -455,6 +437,7 @@ pub fn read(path: &Path) -> Result<Info> {
     for reference in spine
         .children()
         .filter(|n| n.tag_name().name() == "itemref")
+        .take(MOST)
     {
         let Some(href) = reference
             .attribute("idref")
@@ -503,7 +486,7 @@ pub fn read(path: &Path) -> Result<Info> {
         let Ok(document) = xml(&text) else {
             continue;
         };
-        for (title, depth, href) in links(&document) {
+        for (title, depth, href) in links(&document).into_iter().take(MOST) {
             let (href, fragment) = resolve(&from, &href);
             let Some((start, ids)) = ids.get(&href) else {
                 continue;
@@ -530,8 +513,8 @@ pub fn read(path: &Path) -> Result<Info> {
     })
 }
 
-pub fn cover(path: &Path) -> Result<Vec<u8>> {
-    let mut epub = Epub::open(path)?;
+pub fn cover(file: impl Read + Seek) -> Result<Vec<u8>> {
+    let mut epub = Epub::open(file)?;
     let package = package(&mut epub)?;
     let opf = xml(&package.text)?;
     let name = cover_name(&package, &opf).context("it has no cover")?;
@@ -541,7 +524,7 @@ pub fn cover(path: &Path) -> Result<Vec<u8>> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::io::Write;
+    use std::{fs::File, io::Write, path::Path};
     use zip::write::SimpleFileOptions;
 
     /// Writes an EPUB with these files and returns where it is.
@@ -600,7 +583,7 @@ pub mod tests {
                 ("OEBPS/i/c v.jpg", "image"),
             ],
         );
-        let book = read(&path).unwrap();
+        let book = read(File::open(&path).unwrap()).unwrap();
         assert_eq!(book.details.title, "Emma");
         assert_eq!(book.details.authors, ["Jane Austen"]);
         assert_eq!(book.details.narrators, ["Some Reader"]);
@@ -618,7 +601,7 @@ pub mod tests {
             .map(|h| (h.title.as_str(), h.depth, h.start))
             .collect();
         assert_eq!(headings, [("I. One", 0, 0), ("Inside", 1, 9)]);
-        assert_eq!(cover(&path).unwrap(), b"image");
+        assert_eq!(cover(File::open(&path).unwrap()).unwrap(), b"image");
     }
 
     #[test]
@@ -636,11 +619,11 @@ pub mod tests {
                 ("OEBPS/text/two.xhtml", TWO),
             ],
         );
-        let index = read(&path).unwrap().index;
+        let index = read(File::open(&path).unwrap()).unwrap().index;
         assert_eq!(index.headings[1].title, "Two");
         assert_eq!((index.headings[1].depth, index.headings[1].start), (1, 4));
         // The cover it names isn't there.
-        assert!(cover(&path).is_err());
+        assert!(cover(File::open(&path).unwrap()).is_err());
     }
 
     #[test]
@@ -648,9 +631,35 @@ pub mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("a.epub");
         std::fs::write(&path, "not a zip").unwrap();
-        assert!(read(&path).is_err());
+        assert!(read(File::open(&path).unwrap()).is_err());
         write(&path, &[("OEBPS/book.opf", "<package/>")]);
-        assert!(read(&path).is_err());
+        assert!(read(File::open(&path).unwrap()).is_err());
+    }
+
+    /// Books that took hours before, by what was done for each element.
+    #[test]
+    fn hostile_books_are_read_quickly() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a.epub");
+        let many = (0..50_000)
+            .map(|i| format!("<dc:creator id='c{i}'>x</dc:creator><meta refines='#c{i}' property='y'>z</meta>"))
+            .collect::<String>();
+        let nested = "<dc:title>".repeat(300) + "t" + &"</dc:title>".repeat(300);
+        let description = format!(
+            "<dc:description>{}</dc:description>",
+            "&lt;div&gt;".repeat(200_000)
+        );
+        let deep = "<div>".repeat(500_000) + "x";
+        for metadata in [many, nested, description] {
+            let opf = format!(
+                "<package xmlns:dc='d'><metadata>{metadata}</metadata><manifest>\
+                 <item id='a' href='a.xhtml'/></manifest><spine><itemref idref='a'/></spine></package>"
+            );
+            write(&path, &[("OEBPS/book.opf", &opf), ("OEBPS/a.xhtml", &deep)]);
+            let started = std::time::Instant::now();
+            assert_eq!(read(File::open(&path).unwrap()).unwrap().index.length, 1);
+            assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+        }
     }
 
     #[test]
