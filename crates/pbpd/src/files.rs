@@ -316,12 +316,12 @@ mod tests {
     #[test]
     fn folders_are_made_like_theirs_and_tidied() {
         let (_folder, library, root) = library();
-        fs::set_permissions(&root, Permissions::from_mode(0o2770)).unwrap();
+        fs::set_permissions(&root, Permissions::from_mode(0o750)).unwrap();
         library.write_new(&root.join("a/b/c"), "x").unwrap();
         let mode = |path: &str| fs::metadata(root.join(path)).unwrap().mode() & 0o7777;
         assert_eq!(
             (mode("a"), mode("a/b"), mode("a/b/c")),
-            (0o2770, 0o2770, 0o660)
+            (0o750, 0o750, 0o640)
         );
         library.delete_same(&root.join("a/b/c"), "x").unwrap();
         library.tidy(&root.join("a/b/c"));

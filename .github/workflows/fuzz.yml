@@ -20,6 +20,11 @@ on:
 permissions:
   contents: read
 
+# A new push makes the round for the last one pointless.
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   fuzz:
     runs-on: ubuntu-latest
