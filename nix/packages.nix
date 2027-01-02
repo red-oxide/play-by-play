@@ -22,7 +22,6 @@ _: {
             # Tests check them.
             ../contrib/play-by-play.toml
             ../docs/openapi.json
-            ../crates/pbpd/tests/files
             (craneLib.fileset.commonCargoSources ../crates)
           ];
         };

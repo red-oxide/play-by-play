@@ -3,7 +3,14 @@
 
 //! The server as its clients see it, on a library of real files.
 
-use std::{fs, io::Write, path::Path, sync::Arc};
+mod samples;
+
+use std::{
+    fs,
+    io::{Cursor, Write},
+    path::Path,
+    sync::Arc,
+};
 
 use axum::{
     Json, Router,
@@ -1187,8 +1194,7 @@ async fn a_damaged_file_doesnt_stand_in_for_the_rest() {
 
 /// The red square in the sample files.
 fn square() -> Vec<u8> {
-    let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files/book.m4b");
-    pbpd::audio::cover(fs::File::open(sample).unwrap(), "m4b").unwrap()
+    pbpd::audio::cover(Cursor::new(samples::book("m4b")), "m4b").unwrap()
 }
 
 #[tokio::test]

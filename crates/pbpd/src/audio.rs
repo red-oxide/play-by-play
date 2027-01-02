@@ -374,8 +374,13 @@ fn cover_of(file: impl Read + Seek, extension: &str) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
+#[path = "../tests/samples/mod.rs"]
+mod samples;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     fn tags(list: &[(&str, &str)]) -> Tags {
         let mut tags = Tags::default();
@@ -438,9 +443,8 @@ mod tests {
             ("ogg", false),
             ("opus", false),
         ] {
-            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files/book");
-            let path = path.with_extension(extension);
-            let file = || std::fs::File::open(&path).unwrap();
+            let whole = samples::book(extension);
+            let file = || Cursor::new(&whole);
             let info = read(file(), extension).unwrap();
             assert!(
                 (info.duration - 0.6).abs() < 0.2,
@@ -462,9 +466,8 @@ mod tests {
             assert_eq!(info.has_cover, has_cover, "{extension}");
             assert_eq!(cover(file(), extension).is_ok(), has_cover, "{extension}");
             // Cut off anywhere, it's read or it isn't.
-            let whole = std::fs::read(&path).unwrap();
             for end in (0..whole.len()).step_by(whole.len() / 50) {
-                let part = || std::io::Cursor::new(&whole[..end]);
+                let part = || Cursor::new(&whole[..end]);
                 let _ = (read(part(), extension), cover(part(), extension));
             }
         }

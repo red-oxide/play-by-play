@@ -3,9 +3,11 @@
 
 //! `pbpd` and `pbp` as they're run, by someone at a terminal and by systemd.
 
+mod samples;
+
 use std::{
     fs,
-    io::{Read, Write},
+    io::{Cursor, Read, Write},
     net::{SocketAddr, TcpStream},
     os::unix::net::UnixDatagram,
     path::{Path, PathBuf},
@@ -333,9 +335,8 @@ fn audiobookshelf(path: &Path, books: &str, cover: &str) {
 fn audiobookshelf_is_taken_over() {
     let running = Running::new(|books| wav(&books.join("emma/a.wav"), "Emma", 60));
     let books = running.path("Books").display().to_string();
-    let files = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files");
     let image = running.path("cover.jpg");
-    let cover = pbpd::audio::cover(fs::File::open(files.join("book.m4b")).unwrap(), "m4b");
+    let cover = pbpd::audio::cover(Cursor::new(samples::book("m4b")), "m4b");
     fs::write(&image, cover.unwrap()).unwrap();
     let database = running.path("abs.sqlite");
     audiobookshelf(&database, &books, image.to_str().unwrap());
