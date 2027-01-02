@@ -185,6 +185,12 @@
               "null"
             ]
           },
+          "genres": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "id": {
             "type": "string"
           },
@@ -235,6 +241,7 @@
           "authors",
           "narrators",
           "series",
+          "genres",
           "added",
           "seq"
         ],
@@ -590,6 +597,23 @@
         ],
         "type": "string"
       },
+      "Genre": {
+        "properties": {
+          "books": {
+            "description": "How many books are in it.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "books"
+        ],
+        "type": "object"
+      },
       "MatchRequest": {
         "properties": {
           "chapters": {
@@ -755,6 +779,31 @@
         ],
         "type": "object"
       },
+      "Person": {
+        "description": "An author or narrator, with their books by title.",
+        "properties": {
+          "books": {
+            "items": {
+              "$ref": "#/components/schemas/BookSummary"
+            },
+            "type": "array"
+          },
+          "name": {
+            "description": "As most of their books spell it.",
+            "type": "string"
+          },
+          "sort_name": {
+            "description": "Last name first, which they're sorted by.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "sort_name",
+          "books"
+        ],
+        "type": "object"
+      },
       "Place": {
         "description": "The same place in both formats.",
         "properties": {
@@ -896,6 +945,15 @@
         },
         "type": "object"
       },
+      "ReadingStatus": {
+        "description": "How far a reader is in a book.",
+        "enum": [
+          "unread",
+          "reading",
+          "finished"
+        ],
+        "type": "string"
+      },
       "Series": {
         "properties": {
           "name": {
@@ -911,6 +969,69 @@
         },
         "required": [
           "name"
+        ],
+        "type": "object"
+      },
+      "SeriesBook": {
+        "properties": {
+          "book": {
+            "$ref": "#/components/schemas/BookSummary"
+          },
+          "number": {
+            "description": "Its number in this series.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/ReadingStatus",
+            "description": "How far you are in it."
+          }
+        },
+        "required": [
+          "status",
+          "book"
+        ],
+        "type": "object"
+      },
+      "SeriesGroup": {
+        "description": "Books that belong together, in reading order.",
+        "properties": {
+          "authors": {
+            "description": "Everyone who wrote one of its books.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "books": {
+            "items": {
+              "$ref": "#/components/schemas/SeriesBook"
+            },
+            "type": "array"
+          },
+          "finished": {
+            "description": "How many of them you finished.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "next": {
+            "description": "The book to go on with: the one you're in, or else the next unread one. Null\nonce you finished them all.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "authors",
+          "books",
+          "finished"
         ],
         "type": "object"
       },
@@ -1096,20 +1217,97 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/v1/authors": {
+      "get": {
+        "operationId": "authors",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Person"
+                  },
+                  "type": "array"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Every author by last name, with their books. Spellings of a name that differ in\ncase, punctuation or order are one person.",
+        "tags": [
+          "books"
+        ]
+      }
+    },
     "/api/v1/books": {
       "get": {
         "operationId": "books",
         "parameters": [
           {
             "description": "Words that all have to be in the title, subtitle, series, or a name.",
-            "in": "path",
+            "in": "query",
             "name": "q",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
+            }
+          },
+          {
+            "description": "An author's name, in any of the ways `/authors` takes for the same.",
+            "in": "query",
+            "name": "author",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "narrator",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "A series' name. `/series` has its books in reading order.",
+            "in": "query",
+            "name": "series",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "genre",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "How far you are in it.",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ReadingStatus"
+            }
+          },
+          {
+            "description": "By title when left out.",
+            "in": "query",
+            "name": "sort",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Sort"
             }
           }
         ],
@@ -1125,6 +1323,15 @@
                 }
               }
             }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -1132,7 +1339,7 @@
             "token": []
           }
         ],
-        "summary": "Every book, by title.",
+        "summary": "Your books, filtered and sorted.",
         "tags": [
           "books"
         ]
@@ -2240,6 +2447,34 @@
         ]
       }
     },
+    "/api/v1/genres": {
+      "get": {
+        "operationId": "genres",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Genre"
+                  },
+                  "type": "array"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Every genre, and how many books are in it.",
+        "tags": [
+          "books"
+        ]
+      }
+    },
     "/api/v1/me": {
       "get": {
         "operationId": "me",
@@ -2262,6 +2497,34 @@
         "summary": "Who the token belongs to.",
         "tags": [
           "devices"
+        ]
+      }
+    },
+    "/api/v1/narrators": {
+      "get": {
+        "operationId": "narrators",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Person"
+                  },
+                  "type": "array"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Every narrator, like the authors.",
+        "tags": [
+          "books"
         ]
       }
     },
@@ -2520,6 +2783,34 @@
         "summary": "Look for new books now. Admins only.",
         "tags": [
           "server"
+        ]
+      }
+    },
+    "/api/v1/series": {
+      "get": {
+        "operationId": "series",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/SeriesGroup"
+                  },
+                  "type": "array"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Every series, with its books in reading order and how far you are. A book in\nseveral series is in each.",
+        "tags": [
+          "books"
         ]
       }
     },

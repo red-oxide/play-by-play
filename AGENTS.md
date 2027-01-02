@@ -15,6 +15,7 @@ Everything is in `crates/pbpd`: a library, and two programs that use it.
 - `model.rs`: what the API sends and takes, and what scans store
 - `scan.rs`, `audio.rs`, `epub.rs`, `details.rs`: finding and reading books
 - `align.rs`: matching places in the audio and the text
+- `browse.rs`: grouping, filtering and sorting the library
 - `db.rs`: SQLite, and the rules for whose progress wins
 - `api.rs`: the HTTP API; `control.rs`: what only root can do, on a Unix socket
 - `app.rs`: shared state and scans; `covers.rs`, `lookup.rs`, `pairing.rs`

@@ -9,6 +9,7 @@ pub mod api;
 pub mod app;
 pub mod audio;
 pub mod audiobookshelf;
+pub mod browse;
 pub mod config;
 pub mod control;
 pub mod covers;
