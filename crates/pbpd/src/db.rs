@@ -1119,7 +1119,11 @@ impl Db {
                 user,
                 id,
                 format.name(),
-                update.audio,
+                // Lengths are rounded differently by different players.
+                update
+                    .audio
+                    .zip(editions.audio.as_ref())
+                    .map(|(at, audio)| at.min(audio.duration)),
                 update.text.as_ref().map(text).transpose()?,
                 fraction,
                 reading.map_or(at, |b| b.started),
@@ -1797,6 +1801,15 @@ mod tests {
             .unwrap();
         assert!(stale.is_err());
         assert!(set(&mut db, &id, "phone", &heard(1.0, 60)).accepted);
+    }
+
+    #[test]
+    fn nobody_is_past_the_end() {
+        let (mut db, id) = both();
+        let end = db.book(&id, "").unwrap().unwrap().audio.unwrap().duration;
+        let result = set(&mut db, &id, "phone", &heard(end + 0.5, 1));
+        assert_eq!(result.progress.audio, Some(end));
+        assert!(result.progress.finished.is_some());
     }
 
     #[test]

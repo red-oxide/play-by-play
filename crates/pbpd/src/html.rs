@@ -167,6 +167,33 @@ impl<'a> Iterator for Pieces<'a> {
     }
 }
 
+/// The entities books use, other than numbers.
+const NAMED: [(&str, char); 23] = [
+    ("amp", '&'),
+    ("lt", '<'),
+    ("gt", '>'),
+    ("quot", '"'),
+    ("apos", '\''),
+    ("nbsp", '\u{a0}'),
+    ("mdash", '—'),
+    ("ndash", '–'),
+    ("hellip", '…'),
+    ("lsquo", '‘'),
+    ("rsquo", '’'),
+    ("ldquo", '“'),
+    ("rdquo", '”'),
+    ("copy", '©'),
+    ("shy", '\u{ad}'),
+    ("eacute", 'é'),
+    ("egrave", 'è'),
+    ("agrave", 'à'),
+    ("ccedil", 'ç'),
+    ("ouml", 'ö'),
+    ("uuml", 'ü'),
+    ("auml", 'ä'),
+    ("ntilde", 'ñ'),
+];
+
 /// The character an entity stands for, if it's one that books use.
 fn entity(name: &str) -> Option<char> {
     if let Some(number) = name.strip_prefix('#') {
@@ -177,32 +204,8 @@ fn entity(name: &str) -> Option<char> {
         };
         return char::from_u32(code.ok()?).filter(|c| *c != '\0');
     }
-    Some(match name {
-        "amp" => '&',
-        "lt" => '<',
-        "gt" => '>',
-        "quot" => '"',
-        "apos" => '\'',
-        "nbsp" => '\u{a0}',
-        "mdash" => '—',
-        "ndash" => '–',
-        "hellip" => '…',
-        "lsquo" => '‘',
-        "rsquo" => '’',
-        "ldquo" => '“',
-        "rdquo" => '”',
-        "copy" => '©',
-        "shy" => '\u{ad}',
-        "eacute" => 'é',
-        "egrave" => 'è',
-        "agrave" => 'à',
-        "ccedil" => 'ç',
-        "ouml" => 'ö',
-        "uuml" => 'ü',
-        "auml" => 'ä',
-        "ntilde" => 'ñ',
-        _ => return None,
-    })
+    let known = NAMED.iter().find(|(known, _)| *known == name);
+    known.map(|(_, character)| *character)
 }
 
 /// Text with its entities replaced. Ones that aren't known stay as they are.

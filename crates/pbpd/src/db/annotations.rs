@@ -262,6 +262,7 @@ impl Db {
             Ok(fraction) => fraction,
             Err(problem) => return Ok(Err(Refusal::Invalid(problem.to_owned()))),
         };
+        let length = editions.audio.as_ref().map_or(0.0, |a| a.duration);
         let created = update.created.map(|c| c.min(now).as_millisecond());
         let kind = match update.kind {
             AnnotationKind::Bookmark => "bookmark",
@@ -277,10 +278,10 @@ impl Db {
                 id,
                 update.book,
                 kind,
-                update.audio,
+                update.audio.map(|at| at.min(length)),
                 update.text.as_ref().map(text).transpose()?,
                 fraction,
-                update.end_audio,
+                update.end_audio.map(|at| at.min(length)),
                 update.end_text.as_ref().map(text).transpose()?,
                 update.quote,
                 update.note,

@@ -26,6 +26,21 @@ test:
 lint:
     {{ cargo }} clippy --workspace --all-targets -- -D warnings
 
+# Line coverage per file; fails below 90%, as the flake's coverage check does. Built in
+# target/tarpaulin so normal builds stay cached. `just coverage --out Html` writes a
+# report to target/coverage.
+coverage *args:
+    {{ cargo }} tarpaulin --workspace --engine llvm --fail-under 90 --target-dir target/tarpaulin --output-dir target/coverage {{ args }}
+
+# cargo-fuzz wants a nightly compiler for the flags it passes; RUSTC_BOOTSTRAP has the
+# stable one, which builds pbpd, take them. What it finds is in fuzz/artifacts, and
+# becomes a test once fixed.
+# Fuzz what comes from files and clients: align, api, audio, cover, epub, names or text
+fuzz target="api" seconds="60":
+    fuzz/seeds.sh
+    cp Cargo.lock fuzz/Cargo.lock
+    {{ if env("IN_NIX_SHELL", "") == "" { "nix develop .#fuzz --command " } else { "" } }}env RUSTC_BOOTSTRAP=1 cargo fuzz run {{ target }} -- -max_total_time={{ seconds }} -max_len=65536 -timeout=10 -rss_limit_mb=2048
+
 # Rewrite docs/openapi.json from the API (a test fails when it is out of date)
 openapi:
     UPDATE_OPENAPI=1 {{ cargo }} test -q -p pbpd --lib the_checked_in_description_is_current

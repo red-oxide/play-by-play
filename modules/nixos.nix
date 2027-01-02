@@ -17,6 +17,7 @@ let
     listen = "${address}:${toString cfg.port}";
     scan_interval = cfg.scanInterval;
     inherit (cfg) pairing libraries;
+    behind_proxy = cfg.behindProxy;
     audible_region = cfg.audibleRegion;
     users = lib.mapAttrs (_: user: { inherit (user) admin; }) cfg.users;
   }
@@ -56,6 +57,45 @@ in
       type = types.port;
       default = 8490;
       description = "Port to listen on.";
+    };
+
+    openFirewall = mkOption {
+      type = types.bool;
+      default = false;
+      description = "Open `port` in the firewall.";
+    };
+
+    behindProxy = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Set when a reverse proxy or `tailscale serve` forwards requests to the server.
+        Each address can only have a few devices waiting to pair, and behind a proxy
+        every request seems to come from the proxy. This makes the server use the
+        address the proxy adds to `X-Forwarded-For` instead. Leave it off when clients
+        connect directly, or anyone could pick their own address.
+      '';
+    };
+
+    socketActivation = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Let systemd own the listening socket (`play-by-play.socket`) and start the
+        server on the first connection. The port stays open across restarts, so clients
+        never see a refused connection during `nixos-rebuild switch`. New books are
+        only looked for while the server runs, which is from the first connection on.
+      '';
+    };
+
+    watchdogSec = mkOption {
+      type = types.ints.unsigned;
+      default = 60;
+      description = ''
+        Restart the server if it stops answering for this many seconds (systemd's
+        WatchdogSec). It only tells the watchdog all is well while its database
+        answers. 0 turns the watchdog off.
+      '';
     };
 
     libraries = mkOption {
@@ -175,13 +215,30 @@ in
     # pbp, in the same package.
     environment.systemPackages = [ cfg.package ];
 
+    networking.firewall.allowedTCPPorts = lib.optional cfg.openFirewall cfg.port;
+
+    systemd.sockets.play-by-play = lib.mkIf cfg.socketActivation {
+      description = "Play by Play socket";
+      wantedBy = [ "sockets.target" ];
+      listenStreams = [ settings.listen ];
+      socketConfig.BindIPv6Only = lib.mkIf (cfg.address == "::") "both";
+    };
+
     systemd.services.play-by-play = {
       description = "Play by Play audiobook and ebook server";
-      after = [ "network.target" ];
-      wantedBy = [ "multi-user.target" ];
+      wantedBy = lib.mkIf (!cfg.socketActivation) [ "multi-user.target" ];
+      requires = lib.optional cfg.socketActivation "play-by-play.socket";
+      wants = [ "network-online.target" ];
+      after = [
+        "network-online.target"
+      ]
+      ++ lib.optional cfg.socketActivation "play-by-play.socket";
+      environment.RUST_LOG = lib.mkDefault "pbpd=info";
       unitConfig.RequiresMountsFor = lib.attrValues cfg.libraries;
       serviceConfig = {
         Type = "notify";
+        NotifyAccess = "main";
+        WatchdogSec = cfg.watchdogSec;
         ExecStart = "${lib.getExe cfg.package} --config ${configFile}";
         Restart = "on-failure";
         RestartSec = 5;
@@ -209,7 +266,9 @@ in
         MemoryDenyWriteExecute = true;
         NoNewPrivileges = true;
         PrivateDevices = true;
+        PrivateIPC = true;
         PrivateTmp = true;
+        PrivateUsers = true;
         ProcSubset = "pid";
         ProtectClock = true;
         ProtectControlGroups = true;
@@ -228,6 +287,8 @@ in
         RestrictNamespaces = true;
         RestrictRealtime = true;
         RestrictSUIDSGID = true;
+        # Reading a damaged book can't take the whole machine down with it.
+        MemoryMax = lib.mkDefault "2G";
         SystemCallArchitectures = "native";
         SystemCallFilter = [
           "@system-service"
@@ -239,9 +300,8 @@ in
 
     systemd.services.play-by-play-backup = lib.mkIf cfg.backup.enable {
       description = "Back up the Play by Play database";
-      requires = [ "play-by-play.service" ];
+      wants = [ "play-by-play.service" ];
       after = [ "play-by-play.service" ];
-      startAt = cfg.backup.schedule;
       # As root, to open the control socket. The server writes the copy.
       serviceConfig = {
         Type = "oneshot";
@@ -253,7 +313,12 @@ in
       };
     };
     systemd.timers.play-by-play-backup = lib.mkIf cfg.backup.enable {
-      timerConfig.Persistent = true;
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = cfg.backup.schedule;
+        Persistent = true;
+        RandomizedDelaySec = "15m";
+      };
     };
   };
 }

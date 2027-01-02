@@ -1,0 +1,81 @@
+# SPDX-FileCopyrightText: 2027 Chris Palmer
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Fuzzing what pbpd reads from files and takes from clients; see `just fuzz`. Not in
+# the workspace: only cargo-fuzz can link these. It has no lock of its own either:
+# `just fuzz` starts from the workspace's, so what's tested is what's shipped.
+
+[package]
+description  = "Fuzz targets for pbpd"
+edition      = "2024"
+license      = "AGPL-3.0-only"
+name         = "pbpd-fuzz"
+publish      = false
+rust-version = "1.91"
+version      = "0.0.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+# As in crates/pbpd/Cargo.toml.
+[dependencies]
+axum           = "0.8.9"
+http-body-util = "0.1.5"
+libfuzzer-sys  = "0.4"
+pbpd           = { path = "../crates/pbpd" }
+serde_json     = "1.0.158"
+tempfile       = "3.27.0"
+tokio          = { version = "1.55.1", features = ["rt"] }
+tower          = { version = "0.5.3", features = ["util"] }
+zip            = { version = "9.10.1", default-features = false, features = ["deflate"] }
+
+[[bin]]
+bench = false
+doc   = false
+name  = "align"
+path  = "targets/align.rs"
+test  = false
+
+[[bin]]
+bench = false
+doc   = false
+name  = "api"
+path  = "targets/api.rs"
+test  = false
+
+[[bin]]
+bench = false
+doc   = false
+name  = "audio"
+path  = "targets/audio.rs"
+test  = false
+
+[[bin]]
+bench = false
+doc   = false
+name  = "cover"
+path  = "targets/cover.rs"
+test  = false
+
+[[bin]]
+bench = false
+doc   = false
+name  = "epub"
+path  = "targets/epub.rs"
+test  = false
+
+[[bin]]
+bench = false
+doc   = false
+name  = "names"
+path  = "targets/names.rs"
+test  = false
+
+[[bin]]
+bench = false
+doc   = false
+name  = "text"
+path  = "targets/text.rs"
+test  = false

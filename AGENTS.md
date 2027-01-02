@@ -24,13 +24,20 @@ Everything is in `crates/pbpd`: a library, and two programs that use it.
 - `audiobookshelf.rs` reads its database in `pbp`, and `import.rs` takes it
   in on the server
 - `organize.rs`: rearranging the library, in `pbp`
-- `tests/server.rs`: the server as its clients see it
+- `html.rs`: goes through HTML without building a tree; `files.rs`: opens and moves
+  files without following links
+- `server.rs`: connections and their time limits; `systemd.rs`: readiness, watchdog,
+  socket activation
+- `tests/server.rs`: the server as its clients see it; `tests/programs.rs`: both
+  programs as they're run
+- `fuzz/`: fuzz targets, outside the workspace
 - `modules/nixos.nix`: `services.play-by-play`, tested in a VM by `nix/checks.nix`
 
 ## Commands
 
 The `just` recipes run Cargo through `nix develop` outside the dev shell: `just test`,
-`just lint`, `just fmt`, `just deny`, `just openapi`, `just check`. `just verify` is
+`just lint`, `just fmt`, `just deny`, `just openapi`, `just coverage`, `just check`.
+`just fuzz epub 300` fuzzes one target for five minutes. `just verify` is
 everything CI checks.
 
 ## Rules
@@ -45,7 +52,13 @@ everything CI checks.
   or a type, and update `docs/api.md`.
 - **Never edit a migration** in `db.rs` that was released; append one.
 - **Reading a file may fail but not panic**, whatever is in it. Limit what's read into
-  memory.
+  memory, and keep the time it takes in line with its size. What a fuzzer finds becomes a
+  test.
+- **Never follow a link in a library.** Open files with `files::open` and change them
+  through `files::Library`: `pbp` is root, and others may write there. `SECURITY.md`
+  says who's trusted with what.
+- **Limit what one user can send**, in size and number, and don't hold the database for
+  longer than one book takes: the watchdog counts on it.
 - **Options**: a new one in `config.rs` goes in `contrib/play-by-play.toml` and
   `modules/nixos.nix` too.
 - **Licensing (REUSE)**: every file needs an SPDX header like its neighbors'.

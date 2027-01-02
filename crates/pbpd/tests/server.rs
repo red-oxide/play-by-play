@@ -1155,3 +1155,207 @@ async fn every_route_checks_who_asks() {
     }
     assert!(admins >= 20, "only {admins} routes are for admins");
 }
+
+/// An M4B that says a second has no parts, which the crate that reads them divides by.
+/// The fuzzer found it: one such file used to end every scan of its library.
+#[tokio::test]
+async fn a_damaged_file_doesnt_stand_in_for_the_rest() {
+    fn atom(name: &[u8], inside: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(inside.len() + 8).unwrap();
+        [&size.to_be_bytes(), name, inside].concat()
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let books = folder.path().join("Books");
+    epub(&books.join("Emma/Emma.epub"), "Emma", "Jane Austen", &[10]);
+    let mut header = [0; 100];
+    // The time scale at 12 stays 0.
+    header[16..20].copy_from_slice(&1000_u32.to_be_bytes());
+    let file = [
+        atom(b"ftyp", b"M4B \0\0\0\0isom"),
+        atom(b"moov", &atom(b"mvhd", &header)),
+    ];
+    fs::create_dir_all(books.join("Dracula")).unwrap();
+    fs::write(books.join("Dracula/a.m4b"), file.concat()).unwrap();
+    let server = Server::start(folder).await;
+    assert_eq!(server.get("/books").await.as_array().unwrap().len(), 1);
+    let problems = server.get("/status").await["problems"].to_string();
+    assert!(
+        problems.contains("a.m4b") && problems.contains("damaged"),
+        "{problems}"
+    );
+}
+
+/// The red square in the sample files.
+fn square() -> Vec<u8> {
+    let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files/book.m4b");
+    pbpd::audio::cover(fs::File::open(sample).unwrap(), "m4b").unwrap()
+}
+
+#[tokio::test]
+async fn covers_and_chapters_are_set_and_reset() {
+    let server = Server::new().await;
+    let id = server.id("dracula").await;
+    let ask = async |method: &str, path: String, body: Vec<u8>| {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("/api/v1/books/{id}/{path}"))
+            .header(header::AUTHORIZATION, format!("Bearer {}", server.chris));
+        let response = server.send(request.body(Body::from(body)).unwrap()).await;
+        let kind = response.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        (
+            response.status(),
+            kind,
+            response.into_body().collect().await.unwrap().to_bytes(),
+        )
+    };
+    assert_eq!(
+        ask("GET", "cover".into(), vec![]).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(ask("PUT", "cover".into(), square()).await.0, StatusCode::OK);
+    let (status, kind, bytes) = ask("GET", "cover".into(), vec![]).await;
+    assert_eq!((status, kind.as_str()), (StatusCode::OK, "image/jpeg"));
+    assert_eq!(bytes, square());
+    assert_eq!(
+        ask("GET", "cover?width=300".into(), vec![]).await.0,
+        StatusCode::OK
+    );
+    let (status, ..) = ask("PUT", "cover".into(), b"not an image".to_vec()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, ..) = ask("PUT", "cover".into(), vec![0; 21 << 20]).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        ask("DELETE", "cover".into(), vec![]).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        ask("GET", "cover".into(), vec![]).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    let chapters = format!("/books/{id}/chapters");
+    let (status, _) = server
+        .ask(
+            &server.chris,
+            "PUT",
+            &chapters,
+            json!([{"title": "x".repeat(2000), "start": 0}]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let one = json!([{"title": "Only", "start": 0.0}]);
+    let book = server.ok("PUT", &chapters, one).await;
+    assert_eq!(book["audio"]["chapters"][0]["title"], "Only");
+    let book = server.ok("DELETE", &chapters, Value::Null).await;
+    assert_ne!(book["audio"]["chapters"][0]["title"], "Only");
+}
+
+#[tokio::test]
+async fn books_are_taken_apart_and_places_found() {
+    let server = Server::new().await;
+    let id = server.id("dracula").await;
+    let found = server.get(&format!("/books/{id}/place?total=0.5")).await;
+    assert_eq!(found["audio"], 150.0);
+    let found = server.get(&format!("/books/{id}/place?audio=150")).await;
+    assert_eq!(found["text"]["total"], 0.5);
+    let places = format!("/books/{id}/places");
+    server
+        .ok(
+            "POST",
+            &places,
+            json!({"audio": 10.0, "text": {"total": 0.5}}),
+        )
+        .await;
+    let found = server.get(&format!("/books/{id}/place?total=0.5")).await;
+    assert_eq!(found["audio"], 10.0);
+    server.ok("DELETE", &places, Value::Null).await;
+
+    let text = server
+        .ok("POST", &format!("/books/{id}/split"), Value::Null)
+        .await;
+    assert!(text["audio"].is_null());
+    let other = json!({"other": text["id"]});
+    let both = server
+        .ok("POST", &format!("/books/{id}/merge"), other)
+        .await;
+    assert!(!both["text"].is_null());
+    let (status, _) = server
+        .ask(&server.chris, "GET", "/books/nothing", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    for (path, wrong) in [
+        ("/books?sort=nope", 400),
+        ("/stats?tz=Nowhere", 422),
+        ("/stats?from=x", 400),
+    ] {
+        let (status, answer) = server.ask(&server.chris, "GET", path, Value::Null).await;
+        assert_eq!(status.as_u16(), wrong, "{path}");
+        assert!(answer["error"].is_string(), "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn what_someone_made_can_be_deleted() {
+    let server = Server::new().await;
+    let id = server.id("emma").await;
+    let new = || uuid::Uuid::new_v4().to_string();
+    let (mark, list, session) = (new(), new(), new());
+    let place = json!({"book": id, "kind": "bookmark", "text": {"total": 0.5}});
+    server
+        .ok("PUT", &format!("/annotations/{mark}"), place)
+        .await;
+    let books = json!({"name": "Mine", "books": [id]});
+    server
+        .ok("PUT", &format!("/collections/{list}"), books)
+        .await;
+    assert_eq!(
+        server.get(&format!("/collections/{list}")).await["books"][0]["id"],
+        json!(id)
+    );
+    let read = json!({
+        "book": id, "format": "text", "seconds": 60,
+        "started": "2026-12-01T10:00:00Z", "ended": "2026-12-01T10:01:00Z",
+    });
+    server
+        .ok("PUT", &format!("/sessions/{session}"), read)
+        .await;
+    assert_eq!(server.get("/sessions").await.as_array().unwrap().len(), 1);
+    for path in [
+        format!("/annotations/{mark}"),
+        format!("/collections/{list}"),
+        format!("/sessions/{session}"),
+    ] {
+        let all = path.rsplit_once('/').unwrap().0;
+        server.ok("DELETE", &path, Value::Null).await;
+        assert_eq!(server.get(all).await, json!([]), "{all}");
+    }
+    server
+        .ok("DELETE", &format!("/books/{id}/progress"), Value::Null)
+        .await;
+    let device = server.get("/devices").await;
+    let device = device
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["user"] == "anna")
+        .unwrap();
+    // One's own or an admin's to take away.
+    let others = server.get("/devices").await;
+    let chris = others
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["user"] == "chris")
+        .unwrap();
+    let address = |d: &Value| format!("/devices/{}", d["id"]);
+    let (status, _) = server
+        .ask(&server.anna, "DELETE", &address(chris), Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    server.ok("DELETE", &address(device), Value::Null).await;
+    let (status, _) = server.ask(&server.anna, "GET", "/me", Value::Null).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}

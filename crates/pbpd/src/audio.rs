@@ -6,6 +6,7 @@
 use std::{
     collections::HashMap,
     io::{BufReader, Read, Seek},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     time::Duration,
 };
@@ -166,8 +167,19 @@ fn seconds(duration: Duration) -> f64 {
 }
 
 /// Reads everything about a file but its sound.
+/// Runs a parser. Some of them panic over files that are damaged, such as one that
+/// says a second has no parts; that's a problem with the file like any other.
+fn careful<T>(parse: impl FnOnce() -> Result<T>) -> Result<T> {
+    let parsed = catch_unwind(AssertUnwindSafe(parse));
+    parsed.unwrap_or_else(|_| anyhow::bail!("it's damaged"))
+}
+
 /// `extension` says what it is.
 pub fn read(file: impl Read + Seek, extension: &str) -> Result<Info> {
+    careful(|| read_any(file, extension))
+}
+
+fn read_any(file: impl Read + Seek, extension: &str) -> Result<Info> {
     let mut file = BufReader::new(file);
     let mut info = match extension {
         "m4b" | "m4a" | "mp4" => read_mp4(&mut file),
@@ -335,6 +347,10 @@ fn read_vorbis(file: &mut (impl Read + Seek), extension: &str) -> Result<Info> {
 
 /// The cover inside a file.
 pub fn cover(file: impl Read + Seek, extension: &str) -> Result<Vec<u8>> {
+    careful(|| cover_of(file, extension))
+}
+
+fn cover_of(file: impl Read + Seek, extension: &str) -> Result<Vec<u8>> {
     let mut file = BufReader::new(file);
     let image = match extension {
         "m4b" | "m4a" | "mp4" => {
@@ -410,5 +426,47 @@ mod tests {
         assert_eq!(clock("01:02:03.5"), Some(3723.5));
         assert_eq!(clock("nope"), None);
         assert_eq!(clock("-1:00"), None);
+    }
+
+    /// Real files, made by ffmpeg out of the same tags.
+    #[test]
+    fn every_type_says_the_same() {
+        for (extension, has_cover) in [
+            ("m4b", true),
+            ("mp3", true),
+            ("flac", true),
+            ("ogg", false),
+            ("opus", false),
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files/book");
+            let path = path.with_extension(extension);
+            let file = || std::fs::File::open(&path).unwrap();
+            let info = read(file(), extension).unwrap();
+            assert!(
+                (info.duration - 0.6).abs() < 0.2,
+                "{extension}: {}",
+                info.duration
+            );
+            let details = info.tags.details();
+            assert_eq!(details.title, "Made Up", "{extension}");
+            assert_eq!(details.authors, ["Ann Author"], "{extension}");
+            assert_eq!(details.narrators, ["Bob Reader"], "{extension}");
+            assert_eq!(details.genres, ["Novel"], "{extension}");
+            assert_eq!(details.year, Some(2026), "{extension}");
+            // ffmpeg doesn't write them to these.
+            if !matches!(extension, "flac" | "ogg") {
+                let chapters: Vec<_> = info.chapters.iter().map(|c| c.title.as_str()).collect();
+                assert_eq!(chapters, ["Opening", "Chapter Two"], "{extension}");
+                assert!((info.chapters[1].start - 0.3).abs() < 0.1, "{extension}");
+            }
+            assert_eq!(info.has_cover, has_cover, "{extension}");
+            assert_eq!(cover(file(), extension).is_ok(), has_cover, "{extension}");
+            // Cut off anywhere, it's read or it isn't.
+            let whole = std::fs::read(&path).unwrap();
+            for end in (0..whole.len()).step_by(whole.len() / 50) {
+                let part = || std::io::Cursor::new(&whole[..end]);
+                let _ = (read(part(), extension), cover(part(), extension));
+            }
+        }
     }
 }

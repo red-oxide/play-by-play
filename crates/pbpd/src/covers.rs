@@ -181,7 +181,7 @@ pub mod tests {
         }
         // Long after, the cached one goes, and the set one once nothing has it.
         let old = SystemTime::now() - KEPT - Duration::from_secs(1);
-        for path in ["cache", "state/covers"] {
+        for path in ["cache", "covers"] {
             for entry in fs::read_dir(folder.path().join(path)).unwrap() {
                 let file = fs::File::options().write(true).open(entry.unwrap().path());
                 file.unwrap().set_modified(old).unwrap();

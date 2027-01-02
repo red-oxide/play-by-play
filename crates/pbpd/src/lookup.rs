@@ -29,21 +29,23 @@ const COVER_HOSTS: [&str; 4] = [
     "archive.org",
 ];
 
+const STORES: [(&str, &str); 10] = [
+    ("us", "com"),
+    ("ca", "ca"),
+    ("uk", "co.uk"),
+    ("au", "com.au"),
+    ("fr", "fr"),
+    ("de", "de"),
+    ("jp", "co.jp"),
+    ("it", "it"),
+    ("in", "in"),
+    ("es", "es"),
+];
+
 /// The ending of Audible's address in a region.
 pub fn store(region: &str) -> Option<&'static str> {
-    Some(match region {
-        "us" => "com",
-        "ca" => "ca",
-        "uk" => "co.uk",
-        "au" => "com.au",
-        "fr" => "fr",
-        "de" => "de",
-        "jp" => "co.jp",
-        "it" => "it",
-        "in" => "in",
-        "es" => "es",
-        _ => return None,
-    })
+    let found = STORES.iter().find(|(known, _)| *known == region);
+    found.map(|(_, ending)| *ending)
 }
 
 pub struct Lookup {

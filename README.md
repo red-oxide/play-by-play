@@ -60,12 +60,16 @@ Pin `github:red-oxide/play-by-play`, import `nixosModules.default`, then:
 }
 ```
 
-It listens on `127.0.0.1:8490` without TLS, so put a reverse proxy in front of it.
+It listens on `127.0.0.1:8490` without TLS, so put a reverse proxy in front of it, and
+set `behindProxy`. With `socketActivation`, systemd keeps the port open while the server
+restarts. It's restarted when it stops answering, and runs in a
+[sandbox](SECURITY.md#whats-trusted) that only sees the library.
 It backs its database up every day to `/var/lib/private/play-by-play/backups`.
 
 Elsewhere, build it with `cargo build --release` and start it with
 `pbpd --config` and a copy of
-[`contrib/play-by-play.toml`](contrib/play-by-play.toml).
+[`contrib/play-by-play.toml`](contrib/play-by-play.toml), or as a service with
+[`contrib/play-by-play.service`](contrib/play-by-play.service).
 
 ## Setting it up
 

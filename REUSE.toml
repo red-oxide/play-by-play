@@ -13,6 +13,7 @@ path = [
   ".tack/.gitignore",
   ".tack/pins.lock.json",
   "Cargo.lock",
+  "crates/pbpd/tests/files/*",
   "docs/openapi.json",
 ]
 

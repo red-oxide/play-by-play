@@ -54,7 +54,7 @@ pub struct Plan {
 }
 
 /// A name that any file system and share takes, and that scans don't skip.
-pub(crate) fn safe(name: &str) -> String {
+pub fn safe(name: &str) -> String {
     let mut safe = String::new();
     for c in name.replace(": ", " - ").chars() {
         safe.push(match c {
@@ -73,7 +73,8 @@ pub(crate) fn safe(name: &str) -> String {
     while safe.len() > 150 {
         safe = &safe[..safe.floor_char_boundary(safe.len() - 1)];
     }
-    safe.trim_end().to_owned()
+    // Cutting it can leave one at the end again.
+    safe.trim_end_matches(['.', ' ']).to_owned()
 }
 
 /// "5" is "05", to sort by; "1.5" is "01.5".
@@ -84,7 +85,7 @@ fn padded(number: &str) -> String {
 
 /// The folder of a book's series, if it has one, the start of its own folder's
 /// name, and its title.
-pub(crate) fn names(details: &Details) -> Option<(PathBuf, String, String)> {
+pub fn names(details: &Details) -> Option<(PathBuf, String, String)> {
     let title = safe(&details.title);
     if title.is_empty() {
         return None;
@@ -564,6 +565,7 @@ mod tests {
         assert!(names(&book("x", "...")).is_none());
         assert!(safe(&"é".repeat(200)).len() <= 150);
         assert_eq!(safe(".hack//"), "hack--");
+        assert_eq!(safe(&format!("{}. b", "a".repeat(149))), "a".repeat(149));
     }
 
     #[test]

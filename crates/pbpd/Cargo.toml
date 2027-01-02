@@ -12,6 +12,9 @@ repository.workspace   = true
 rust-version.workspace = true
 version.workspace      = true
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow = "1.0.106"
 axum = "0.8.9"
@@ -77,5 +80,6 @@ zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 [dev-dependencies]
 http-body-util = "0.1.5"
 rusqlite       = "0.44"
+rustix         = { version = "1", features = ["process"] }
 tempfile       = "3.27.0"
 uuid           = "1"
