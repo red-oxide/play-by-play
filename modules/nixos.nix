@@ -23,7 +23,9 @@ let
   // lib.optionalAttrs (cfg.uploads != null) { inherit (cfg) uploads; };
 
   # The one the server may write to, if any.
-  writable = lib.optionals (cfg.uploads != null && cfg.libraries ? ${cfg.uploads}) [ cfg.libraries.${cfg.uploads} ];
+  writable = lib.optionals (cfg.uploads != null && cfg.libraries ? ${cfg.uploads}) [
+    cfg.libraries.${cfg.uploads}
+  ];
   unchecked = (pkgs.formats.toml { }).generate "play-by-play-unchecked.toml" settings;
 
   # Fails the build, not the service, on a configuration the server refuses.
