@@ -202,14 +202,15 @@ fn is_there(at: &OwnedFd, name: &OsStr) -> Result<bool> {
 }
 
 fn own_like(file: &File, like: &fs::Metadata) -> Result<()> {
+    // Only root can give files away. Everyone else's are their own, and a folder with the
+    // setgid bit passes its group on by itself. The server may not even try: its sandbox
+    // ends it for that.
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
     let now = file.metadata()?;
     if (now.uid(), now.gid()) != (like.uid(), like.gid()) {
-        match std::os::unix::fs::fchown(file, Some(like.uid()), Some(like.gid())) {
-            // Only root can. Everyone else's files are their own, and a folder with
-            // the setgid bit passes its group on by itself.
-            Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
-            done => done?,
-        }
+        std::os::unix::fs::fchown(file, Some(like.uid()), Some(like.gid()))?;
     }
     Ok(())
 }

@@ -44,7 +44,7 @@ reqwest = { version = "0.13.6", default-features = false, features = [
 ] }
 roxmltree = "0.21.3"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
-rustix = { version = "1.1.7", features = ["fs"] }
+rustix = { version = "1.1.7", features = ["fs", "process"] }
 sd-notify = "0.5.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.158"
@@ -80,6 +80,5 @@ zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 [dev-dependencies]
 http-body-util = "0.1.5"
 rusqlite       = "0.44"
-rustix         = { version = "1", features = ["process"] }
 tempfile       = "3.27.0"
 uuid           = "1"
