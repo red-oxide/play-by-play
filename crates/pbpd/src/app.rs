@@ -22,6 +22,7 @@ use crate::{
     lookup::Lookup,
     pairing::Pairings,
     scan,
+    uploads::Uploads,
 };
 
 pub struct App {
@@ -32,6 +33,8 @@ pub struct App {
     pub pairing: bool,
     pub users: BTreeMap<String, UserConfig>,
     pub libraries: BTreeMap<String, PathBuf>,
+    /// None when they're off.
+    pub uploads: Option<Uploads>,
     scan_interval: Duration,
     /// The newest change, for clients that wait for one; negative when stopping.
     changed: watch::Sender<i64>,
@@ -66,6 +69,10 @@ impl App {
             pairing: config.pairing,
             users: config.users.clone(),
             libraries: config.libraries.clone(),
+            uploads: config
+                .uploads
+                .as_ref()
+                .and_then(|name| Some(Uploads::new(name, config.libraries.get(name)?))),
             scan_interval: Duration::from_secs(config.scan_interval),
             changed: watch::Sender::new(seq),
             rescan: Notify::new(),
@@ -119,6 +126,17 @@ impl App {
         self.scans().paused = Some(Instant::now() + most);
     }
 
+    /// Keeps scans from starting while files are added. None when they're paused, as
+    /// something else is moving files then.
+    pub async fn hold_library(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let held = self.scan_lock.lock().await;
+        let paused = self
+            .scans()
+            .paused
+            .is_some_and(|until| until > Instant::now());
+        (!paused).then_some(held)
+    }
+
     pub fn resume_scans(&self) {
         self.scans().paused = None;
         self.request_scan();
@@ -135,6 +153,13 @@ impl App {
             return;
         }
         self.scans().scanning = true;
+        if self.uploads.is_some() {
+            let app = self.clone();
+            let clean = move || app.uploads.as_ref().map(Uploads::clean);
+            if let Err(e) = tokio::task::spawn_blocking(clean).await {
+                error!("{e}");
+            }
+        }
         let mut problems = Vec::new();
         for (name, root) in self.libraries.clone() {
             let app = self.clone();

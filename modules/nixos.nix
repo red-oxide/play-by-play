@@ -19,7 +19,11 @@ let
     inherit (cfg) pairing libraries;
     audible_region = cfg.audibleRegion;
     users = lib.mapAttrs (_: user: { inherit (user) admin; }) cfg.users;
-  };
+  }
+  // lib.optionalAttrs (cfg.uploads != null) { inherit (cfg) uploads; };
+
+  # The one the server may write to, if any.
+  writable = lib.optionals (cfg.uploads != null && cfg.libraries ? ${cfg.uploads}) [ cfg.libraries.${cfg.uploads} ];
   unchecked = (pkgs.formats.toml { }).generate "play-by-play-unchecked.toml" settings;
 
   # Fails the build, not the service, on a configuration the server refuses.
@@ -60,6 +64,18 @@ in
       description = ''
         Folders with books, by name. Audiobooks and ebooks can share one. The
         server only reads them, and needs permission to: see `extraGroups`.
+      '';
+    };
+
+    uploads = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "books";
+      description = ''
+        The library admins can add books to from their devices. The server can then
+        write to that one, and needs permission to: a folder with the group of
+        `extraGroups` that the group can write to, with its setgid bit set so that new
+        books get that group too.
       '';
     };
 
@@ -147,6 +163,13 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.uploads == null || cfg.libraries ? ${cfg.uploads};
+        message = "services.play-by-play.uploads has to be one of its libraries.";
+      }
+    ];
+
     # pbp, in the same package.
     environment.systemPackages = [ cfg.package ];
 
@@ -170,10 +193,14 @@ in
         # Holds the control socket: only root and the service get in.
         RuntimeDirectory = "play-by-play";
         RuntimeDirectoryMode = "0700";
-        UMask = "0077";
+        # New folders in the library have to be open to its readers. What's private has
+        # folders nobody else can enter.
+        UMask = if cfg.uploads == null then "0077" else "0002";
 
         # Libraries can be under /home, which is hidden otherwise.
-        BindReadOnlyPaths = lib.attrValues cfg.libraries;
+        BindReadOnlyPaths = lib.subtractLists writable (lib.attrValues cfg.libraries);
+        BindPaths = writable;
+        ReadWritePaths = writable;
         CapabilityBoundingSet = "";
         DevicePolicy = "closed";
         LockPersonality = true;

@@ -9,6 +9,10 @@ listen = "127.0.0.1:8490"
 # Seconds between looking for new books (60 to 86400).
 scan_interval = 900
 
+# The library admins can add books to from their devices. Left out, nobody can, and
+# the server never writes to any of them.
+# uploads = "books"
+
 # Whether new devices can ask to pair.
 pairing = true
 

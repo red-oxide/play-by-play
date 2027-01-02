@@ -12,12 +12,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     db::{Db, OnDisk},
-    model::{Chapter, Details, Format, ProgressUpdate, TextPlace},
+    model::{
+        AnnotationUpdate, Chapter, CollectionUpdate, Details, Format, ProgressUpdate,
+        SessionUpdate, TextPlace,
+    },
 };
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Import {
     pub books: Vec<ImportBook>,
+    pub collections: Vec<ImportCollection>,
+    /// Whose shared collections become, as they belong to nobody there.
+    pub shared_owner: String,
     /// Only say what would happen.
     pub dry_run: bool,
 }
@@ -29,6 +35,40 @@ pub struct ImportBook {
     pub details: Details,
     pub chapters: Vec<Chapter>,
     pub progress: Vec<ImportProgress>,
+    pub bookmarks: Vec<ImportBookmark>,
+    pub sessions: Vec<ImportSession>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImportBookmark {
+    /// Always the same for the same one, so it isn't taken twice.
+    pub id: String,
+    pub user: String,
+    pub audio: f64,
+    pub note: String,
+    pub created: Timestamp,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImportSession {
+    pub id: String,
+    pub user: String,
+    pub started: Timestamp,
+    pub ended: Timestamp,
+    pub seconds: f64,
+}
+
+/// A collection, or somebody's playlist.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImportCollection {
+    pub id: String,
+    /// None for a shared one.
+    pub user: Option<String>,
+    pub name: String,
+    pub description: Option<String>,
+    /// Which of the imported books are in it, in order.
+    pub books: Vec<usize>,
+    pub changed: Timestamp,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -42,7 +82,14 @@ pub struct ImportProgress {
     pub at: Timestamp,
 }
 
-/// What came of each book, in the order they were sent.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ImportReport {
+    /// What came of each book, in the order they were sent.
+    pub books: Vec<Imported>,
+    pub collections: usize,
+    pub problems: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Imported {
     /// The book here; None when there's none like it.
@@ -52,12 +99,14 @@ pub struct Imported {
     pub chapters: bool,
     /// Whose place was taken. Not those who have been in it here since.
     pub progress: Vec<String>,
+    pub bookmarks: usize,
+    pub sessions: usize,
     pub problems: Vec<String>,
 }
 
 const DEVICE: &str = "Audiobookshelf";
 
-pub fn run(db: &mut Db, import: &Import, now: Timestamp) -> Result<Vec<Imported>> {
+pub fn run(db: &mut Db, import: &Import, now: Timestamp) -> Result<ImportReport> {
     // The formats each book here is in, and the details its files give.
     let mut here: BTreeMap<String, Vec<OnDisk>> = BTreeMap::new();
     for edition in db.on_disk()? {
@@ -106,7 +155,51 @@ pub fn run(db: &mut Db, import: &Import, now: Timestamp) -> Result<Vec<Imported>
         }
         results.push(done);
     }
-    Ok(results)
+    let mut report = ImportReport {
+        books: results,
+        ..ImportReport::default()
+    };
+    lists(db, import, now, &mut report)?;
+    Ok(report)
+}
+
+/// Takes the collections, with the books in them that are here.
+fn lists(db: &mut Db, import: &Import, now: Timestamp, report: &mut ImportReport) -> Result<()> {
+    for list in &import.collections {
+        let books = list
+            .books
+            .iter()
+            .filter_map(|i| report.books.get(*i)?.book.clone());
+        let books: Vec<String> = books.collect();
+        if books.is_empty() {
+            continue;
+        }
+        let update = CollectionUpdate {
+            name: list.name.clone(),
+            description: list.description.clone(),
+            shared: list.user.is_none(),
+            books,
+            changed: Some(list.changed),
+        };
+        let owner = list.user.as_ref().unwrap_or(&import.shared_owner);
+        // Anything that was done to it here since stays.
+        if db
+            .collection_changed(&list.id)?
+            .is_some_and(|at| at >= list.changed)
+        {
+            continue;
+        }
+        if !import.dry_run
+            && let Err(problem) = db.set_collection(owner, true, &list.id, &update, now)?
+        {
+            report
+                .problems
+                .push(format!("collection {}: {problem}", list.name));
+            continue;
+        }
+        report.collections += 1;
+    }
+    Ok(())
 }
 
 fn one(
@@ -177,6 +270,43 @@ fn one(
             }
         }
         done.progress.push(progress.user.clone());
+    }
+    if !formats.contains(&Format::Audio) {
+        return Ok(());
+    }
+    for bookmark in &book.bookmarks {
+        let changed = db.annotation_changed(&bookmark.user, &bookmark.id)?;
+        if changed.is_some_and(|at| at >= bookmark.created) {
+            continue;
+        }
+        let update = AnnotationUpdate {
+            book: id.to_owned(),
+            audio: Some(bookmark.audio),
+            note: Some(bookmark.note.clone()).filter(|n| !n.trim().is_empty()),
+            created: Some(bookmark.created),
+            changed: Some(bookmark.created),
+            ..AnnotationUpdate::default()
+        };
+        if !dry_run
+            && let Err(problem) = db.set_annotation(&bookmark.user, &bookmark.id, &update, now)?
+        {
+            done.problems.push(format!("a bookmark: {problem}"));
+            continue;
+        }
+        done.bookmarks += 1;
+    }
+    for session in &book.sessions {
+        let update = SessionUpdate {
+            book: id.to_owned(),
+            format: Format::Audio,
+            started: session.started,
+            ended: session.ended,
+            seconds: session.seconds,
+        };
+        let ended = session.ended.as_millisecond();
+        if dry_run || db.keep_session(&session.user, DEVICE, &session.id, &update, ended)? {
+            done.sessions += 1;
+        }
     }
     Ok(())
 }

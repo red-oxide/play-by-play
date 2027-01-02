@@ -17,6 +17,8 @@ Everything is in `crates/pbpd`: a library, and two programs that use it.
 - `align.rs`: matching places in the audio and the text
 - `browse.rs`: grouping, filtering and sorting the library
 - `db.rs`: SQLite, and the rules for whose progress wins
+- `db/`: annotations, collections and sessions, in the same database
+- `uploads.rs`: adding books to the library
 - `api.rs`: the HTTP API; `control.rs`: what only root can do, on a Unix socket
 - `app.rs`: shared state and scans; `covers.rs`, `lookup.rs`, `pairing.rs`
 - `audiobookshelf.rs` reads its database in `pbp`, and `import.rs` takes it
@@ -33,8 +35,9 @@ everything CI checks.
 
 ## Rules
 
-- **The server only reads the library.** Anything that writes to it belongs in
-  `pbp`, shows what it will do first, and can be undone.
+- **The server only reads the library**, but for `uploads.rs`, which is off by default and
+  only adds files. Anything else that writes to it belongs in `pbp`, shows what it will do
+  first, and can be undone.
 - **Progress is never lost.** Missing files hide a book; nothing is deleted. Moved
   files are known by their fingerprint. Test both when changing scans.
 - **The API is a contract** with apps in other repositories. Add to it freely;

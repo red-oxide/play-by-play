@@ -22,3 +22,4 @@ pub mod model;
 pub mod organize;
 pub mod pairing;
 pub mod scan;
+pub mod uploads;

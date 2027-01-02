@@ -17,7 +17,7 @@ use pbpd::{
     app::App,
     config::Config,
     control,
-    import::{Import, ImportBook, ImportProgress},
+    import::{Import, ImportBook, ImportBookmark, ImportCollection, ImportProgress, ImportSession},
     lookup::Lookup,
     model::{Chapter, Details},
     organize,
@@ -111,7 +111,7 @@ impl Server {
 
     async fn start(folder: tempfile::TempDir) -> Server {
         let config = format!(
-            "state_dir = '{0}/state'\n[libraries]\nbooks = '{0}/Books'\n[users]\nchris.admin = true\nanna = {{}}",
+            "state_dir = '{0}/state'\nuploads = 'books'\n[libraries]\nbooks = '{0}/Books'\n[users]\nchris.admin = true\nanna = {{}}",
             folder.path().display()
         );
         let app = App::new(&Config::parse(&config).unwrap()).unwrap();
@@ -266,6 +266,286 @@ async fn books_are_grouped_and_filtered() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(answer["error"].is_string());
+}
+
+const ID: &str = "7D0C5E1A-2B7B-4E0B-8C39-0D5C3E0F9A01";
+
+#[tokio::test]
+async fn annotations_collections_and_time_are_kept() {
+    let server = Server::new().await;
+    let id = server.id("dracula").await;
+    let start = server.get("/changes").await["next"].clone();
+
+    let mark = json!({"book": id, "audio": 30.0, "note": "Here"});
+    let made = server
+        .ok("PUT", &format!("/annotations/{ID}"), mark.clone())
+        .await;
+    assert!(made["annotation"]["text"]["href"].is_string());
+    let list = json!({"name": "Gothic", "books": [id], "shared": true});
+    server
+        .ok("PUT", &format!("/collections/{ID}"), list.clone())
+        .await;
+    let changes = server.get(&format!("/changes?since={start}")).await;
+    // One id, however it was written.
+    assert_eq!(changes["annotations"][0]["id"], json!(ID.to_lowercase()));
+    assert_eq!(changes["collections"][0]["owner"], "chris");
+    let (_, hers) = server
+        .ask(
+            &server.anna,
+            "GET",
+            &format!("/changes?since={start}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (&hers["annotations"], &hers["collections"][0]["name"]),
+        (&json!([]), &json!("Gothic"))
+    );
+    let (_, shared) = server
+        .ask(
+            &server.anna,
+            "GET",
+            &format!("/collections/{}", ID.to_lowercase()),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(shared["books"][0]["title"], "Dracula");
+    let (status, _) = server
+        .ask(&server.anna, "PUT", &format!("/collections/{ID}"), list)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    server
+        .ok("DELETE", &format!("/annotations/{ID}"), Value::Null)
+        .await;
+    assert_eq!(
+        server.get(&format!("/books/{id}/annotations")).await,
+        json!([])
+    );
+    let stale = json!({"book": id, "audio": 30.0, "changed": "2020-01-01T00:00:00Z"});
+    let (status, _) = server
+        .ask(&server.chris, "PUT", &format!("/annotations/{ID}"), stale)
+        .await;
+    assert_eq!(status, StatusCode::GONE);
+    let (status, _) = server
+        .ask(&server.chris, "PUT", "/annotations/nope", mark)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let session = json!({
+        "book": id, "format": "audio", "seconds": 90.0,
+        "started": "2026-07-01T03:00:00Z", "ended": "2026-07-01T03:02:00Z",
+    });
+    server.ok("PUT", &format!("/sessions/{ID}"), session).await;
+    let stats = server
+        .get("/stats?tz=America/New_York&from=2026-06-30&to=2026-06-30")
+        .await;
+    assert_eq!(
+        (&stats["listening"], &stats["days"][0]["date"]),
+        (&json!(90.0), &json!("2026-06-30"))
+    );
+    assert_eq!(server.get("/sessions").await[0]["device"], "chris phone");
+    let (status, _) = server
+        .ask(&server.chris, "GET", "/stats?tz=Mars", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+impl Server {
+    async fn put_file(
+        &self,
+        upload: &str,
+        index: usize,
+        offset: usize,
+        bytes: &[u8],
+    ) -> (StatusCode, Value) {
+        let request = Request::put(format!(
+            "/api/v1/uploads/{upload}/files/{index}?offset={offset}"
+        ))
+        .header(header::AUTHORIZATION, format!("Bearer {}", self.chris))
+        .body(Body::from(bytes.to_vec()))
+        .unwrap();
+        let response = self.send(request).await;
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    /// Sends one file whole, and returns what came of finishing it.
+    async fn upload(&self, name: &str, bytes: &[u8], mut more: Value) -> (StatusCode, Value) {
+        more["files"] = json!([{"name": name, "size": bytes.len()}]);
+        let upload = self.ok("POST", "/uploads", more).await;
+        let id = upload["id"].as_str().unwrap();
+        assert_eq!(self.put_file(id, 0, 0, bytes).await.0, StatusCode::OK);
+        self.ask(
+            &self.chris,
+            "POST",
+            &format!("/uploads/{id}/finish"),
+            Value::Null,
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn books_are_uploaded_in_parts() {
+    let server = Server::new().await;
+    let books = server.folder.path().join("Books");
+    let away = tempfile::tempdir().unwrap();
+    wav(&away.path().join("a.wav"), 20);
+    let sound = fs::read(away.path().join("a.wav")).unwrap();
+
+    let request = json!({
+        "files": [{"name": "2.wav", "size": sound.len()}, {"name": "1.wav", "size": sound.len()}],
+        "details": {"title": "Persuasion: A Novel", "authors": ["Jane Austen"]},
+    });
+    assert_eq!(
+        server
+            .ask(&server.anna, "POST", "/uploads", request.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let upload = server.ok("POST", "/uploads", request).await;
+    let id = upload["id"].as_str().unwrap();
+    // Cut off, gone on with from the wrong place, and then from the right one.
+    let (_, state) = server.put_file(id, 0, 0, &sound[..1000]).await;
+    assert_eq!(state["files"][0]["received"], 1000);
+    assert_eq!(
+        server.put_file(id, 0, 2000, &sound[2000..]).await.0,
+        StatusCode::CONFLICT
+    );
+    let finish = format!("/uploads/{id}/finish");
+    assert_eq!(
+        server
+            .ask(&server.chris, "POST", &finish, Value::Null)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        server.put_file(id, 0, 1000, &sound[1000..]).await.0,
+        StatusCode::OK
+    );
+    let mut long = sound.clone();
+    long.push(0);
+    assert_eq!(
+        server.put_file(id, 1, 0, &long).await.0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(server.put_file(id, 1, 0, &sound).await.0, StatusCode::OK);
+
+    // A scan in the meantime doesn't see it.
+    server.app.scan().await;
+    assert_eq!(server.get("/books").await.as_array().unwrap().len(), 2);
+    let book = server.ok("POST", &finish, Value::Null).await;
+    assert_eq!(book["details"]["authors"], json!(["Jane Austen"]));
+    assert_eq!(book["audio"]["files"][0]["name"], "1.wav");
+    assert!(books.join("Persuasion - A Novel/2.wav").exists());
+    assert!(!books.join(".play-by-play").exists());
+    assert_eq!(
+        server
+            .ask(&server.chris, "POST", &finish, Value::Null)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn an_upload_joins_its_other_format() {
+    let server = Server::new().await;
+    let books = server.folder.path().join("Books");
+    let away = tempfile::tempdir().unwrap();
+    wav(&away.path().join("a.wav"), 20);
+    epub(&away.path().join("a.epub"), "Dracula", "Bram Stoker", &[10]);
+    epub(
+        &away.path().join("b.epub"),
+        "Some Title",
+        "Jane Austen",
+        &[10],
+    );
+    let sound = fs::read(away.path().join("a.wav")).unwrap();
+    let text = fs::read(away.path().join("a.epub")).unwrap();
+    let other = fs::read(away.path().join("b.epub")).unwrap();
+
+    // By name, though Emma is a file with others in its folder.
+    let emma = server.id("emma").await;
+    let (status, book) = server.upload("x.wav", &sound, json!({"book": emma})).await;
+    assert_eq!(status, StatusCode::OK, "{book}");
+    assert_eq!(book["id"], json!(emma));
+    assert!(books.join("Emma/Emma.wav").exists() && !book["text"].is_null());
+    let (status, _) = server.upload("x.wav", &sound, json!({"book": emma})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Dracula has both, so this is another one. It doesn't go in with the first.
+    let (_, book) = server.upload("x.epub", &text, json!({})).await;
+    assert_ne!(book["id"], json!(null));
+    assert!(books.join("Dracula/Dracula.epub").exists());
+    let (_, again) = server.upload("x.epub", &text, json!({})).await;
+    assert_ne!(book["id"], again["id"]);
+    assert!(books.join("Dracula (Bram Stoker)/Dracula.epub").exists());
+
+    // By title and author, into the folder that's there.
+    let (_, heard) = server
+        .upload(
+            "Some Title.wav",
+            &sound,
+            json!({"details": {"authors": ["Jane Austen"]}}),
+        )
+        .await;
+    let (_, both) = server.upload("b.epub", &other, json!({})).await;
+    assert_eq!(heard["id"], both["id"]);
+    assert!(books.join("Some Title/Some Title.epub").exists());
+}
+
+#[tokio::test]
+async fn what_isnt_a_book_isnt_taken() {
+    let server = Server::new().await;
+    for files in [
+        json!([]),
+        json!([{"name": "a.exe", "size": 1}]),
+        json!([{"name": "cover.jpg", "size": 1}]),
+        json!([{"name": "a.epub", "size": 0}]),
+        json!([{"name": "a.epub", "size": 1}, {"name": "A.epub", "size": 1}]),
+    ] {
+        let (status, _) = server
+            .ask(&server.chris, "POST", "/uploads", json!({"files": files}))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{files}");
+    }
+    let files = json!({"files": [{"name": "../../../a.epub", "size": 1}]});
+    let upload = server.ok("POST", "/uploads", files).await;
+    assert_eq!(upload["files"][0]["name"], "-..-..-a.epub");
+    for id in ["..", "nope", "%2e%2e"] {
+        let (status, _) = server
+            .ask(
+                &server.chris,
+                "DELETE",
+                &format!("/uploads/{id}"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{id}");
+    }
+
+    let (status, answer) = server.upload("a.epub", b"not one", json!({})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(answer["error"].as_str().unwrap().contains("can't be read"));
+    assert_eq!(server.get("/books").await.as_array().unwrap().len(), 2);
+    for upload in server.get("/uploads").await.as_array().unwrap() {
+        let path = format!("/uploads/{}", upload["id"].as_str().unwrap());
+        server.ok("DELETE", &path, Value::Null).await;
+    }
+    assert_eq!(server.get("/uploads").await, json!([]));
+
+    // Not where the library should be mounted, either.
+    let root = server.folder.path().join("Books");
+    fs::rename(&root, server.folder.path().join("away")).unwrap();
+    fs::create_dir(&root).unwrap();
+    let files = json!({"files": [{"name": "a.epub", "size": 1}]});
+    let (status, _) = server.ask(&server.chris, "POST", "/uploads", files).await;
+    assert_eq!(status, StatusCode::CONFLICT);
 }
 
 #[tokio::test]
@@ -518,6 +798,20 @@ async fn books_come_over_from_audiobookshelf() {
                     start: 0.0,
                 }],
                 progress: vec![progress(Some(30.0), None)],
+                bookmarks: vec![ImportBookmark {
+                    id: "0b2e9a53-6a1c-4b0e-9a55-1f2f0c9f3d11".into(),
+                    user: "anna".into(),
+                    audio: 12.0,
+                    note: "Here".into(),
+                    created: at("2026-01-02T00:00:00Z"),
+                }],
+                sessions: vec![ImportSession {
+                    id: "0b2e9a53-6a1c-4b0e-9a55-1f2f0c9f3d12".into(),
+                    user: "anna".into(),
+                    started: at("2026-01-02T00:00:00Z"),
+                    ended: at("2026-01-02T00:10:00Z"),
+                    seconds: 500.0,
+                }],
             },
             // Somewhere else there, so it's found by its title and author.
             ImportBook {
@@ -535,15 +829,46 @@ async fn books_come_over_from_audiobookshelf() {
                 ..ImportBook::default()
             },
         ],
+        collections: vec![ImportCollection {
+            id: "0b2e9a53-6a1c-4b0e-9a55-1f2f0c9f3d13".into(),
+            user: None,
+            name: "Classics".into(),
+            description: None,
+            books: vec![1, 2, 0],
+            changed: at("2026-01-02T00:00:00Z"),
+        }],
+        shared_owner: "chris".into(),
         dry_run: false,
     };
-    let request = Request::post("/control/import").header(header::CONTENT_TYPE, "application/json");
-    let request = request
-        .body(Body::from(serde_json::to_string(&import).unwrap()))
-        .unwrap();
-    let routes = control::router(&server.app, server.folder.path().join("backups"));
-    let response = routes.oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    // Again changes nothing.
+    for taken in [1, 0] {
+        let request = Request::post("/control/import")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_string(&import).unwrap()))
+            .unwrap();
+        let routes = control::router(&server.app, server.folder.path().join("backups"));
+        let response = routes.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let report: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(report["problems"], json!([]));
+        assert_eq!(report["collections"], taken);
+        assert_eq!(report["books"][0]["bookmarks"], taken);
+        assert_eq!(report["books"][0]["sessions"], taken);
+    }
+    let (_, marks) = server
+        .ask(&server.anna, "GET", "/annotations", Value::Null)
+        .await;
+    assert_eq!(
+        (&marks[0]["audio"], &marks[0]["note"]),
+        (&json!(12.0), &json!("Here"))
+    );
+    let (_, lists) = server
+        .ask(&server.anna, "GET", "/collections", Value::Null)
+        .await;
+    assert_eq!(lists[0]["books"], json!([emma, dracula]));
+    let (_, stats) = server.ask(&server.anna, "GET", "/stats", Value::Null).await;
+    assert_eq!(stats["listening"], 500.0);
 
     let (_, book) = server
         .ask(

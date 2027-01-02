@@ -28,7 +28,7 @@ use crate::{
     api::{self, Body, Error},
     app::App,
     db::OnDisk,
-    import::{self, Import, Imported},
+    import::{self, Import, ImportReport},
     model::NewDevice,
 };
 
@@ -91,7 +91,7 @@ async fn backup(
 async fn run_import(
     State(app): Shared,
     Body(body): Body<Import>,
-) -> Result<Json<Vec<Imported>>, Error> {
+) -> Result<Json<ImportReport>, Error> {
     let worker = app.clone();
     let work = move || import::run(&mut worker.db(), &body, Timestamp::now());
     let results = tokio::task::spawn_blocking(work).await??;

@@ -31,11 +31,15 @@ It's made of a server (`pbpd`) and a command line tool to manage it
   [one folder](docs/library.md) for both formats. It shows every move first, and
   can take them back.
 - **Takes over from Audiobookshelf**, with everyone's progress.
-- **Only reads your library.** The server can't change a file in it. Files that go
+- **Keeps what you make of it.** Bookmarks and highlights, in both formats too.
+  Collections, for yourself or for everyone. Time spent listening and reading, by day
+  and book.
+- **Only reads your library**, unless you let admins
+  [upload to it](docs/library.md#uploads). Even then it only adds books. Files that go
   missing hide a book; its progress is there when they're back.
 
 Files are sent as they are, never converted, so an app has to be able to play
-them. Podcasts and bookmarks aren't supported.
+them. Podcasts aren't supported.
 
 ## NixOS
 
@@ -99,8 +103,9 @@ and run:
 
 It lists the books it can't find here, and users it can't match by name. Match
 those with `--user theirs=ours`, and leave out `--dry-run` to do it. It brings over
-details, chapters, covers, and where everyone is. Bookmarks, podcasts, collections
-and listening statistics stay behind. Audiobookshelf's files aren't changed.
+details, chapters, covers, and everyone's places, bookmarks, playlists and listening
+time. Collections become shared ones of the first admin's. Podcasts stay behind.
+Audiobookshelf's files aren't changed.
 
 Running it again is safe: whoever has been in a book here since keeps their place.
 

@@ -3,7 +3,7 @@
 
 //! The HTTP API. `docs/openapi.json` describes it, made from this.
 
-use std::{convert::Infallible, sync::Arc};
+use std::{convert::Infallible, io::ErrorKind, sync::Arc};
 
 use axum::{
     Extension, Json, Router,
@@ -18,11 +18,13 @@ use axum::{
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::io::AsyncWriteExt;
 use tokio_stream::{Stream, StreamExt, wrappers::WatchStream};
 use tower_http::{compression::CompressionLayer, services::ServeFile};
 use tracing::error;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
+use uuid::Uuid;
 
 use crate::{
     app::App,
@@ -31,6 +33,7 @@ use crate::{
     lookup::LARGEST_COVER,
     model::*,
     pairing::{self, Poll},
+    uploads::Uploads,
 };
 
 /// Who is asking.
@@ -75,6 +78,9 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 fn answer<T>(answer: Answer<T>) -> Result<T> {
     answer?.map_err(|refusal| match refusal {
         Refusal::NotFound => Error::not_found(),
+        Refusal::Forbidden => Error::new(StatusCode::FORBIDDEN, "that's someone else's"),
+        Refusal::Conflict(problem) => Error::new(StatusCode::CONFLICT, problem),
+        Refusal::Gone => Error::new(StatusCode::GONE, "it was deleted since"),
         Refusal::Invalid(problem) => Error::new(StatusCode::UNPROCESSABLE_ENTITY, problem),
     })
 }
@@ -233,8 +239,9 @@ async fn poll(State(app): Shared, Path(poll_id): Path<String>) -> Response {
 
 /// Who the token belongs to.
 #[utoipa::path(get, path = "/me", tag = "devices", responses((status = 200, body = Me)))]
-async fn me(Extension(user): Extension<User>) -> Json<Me> {
+async fn me(State(app): Shared, Extension(user): Extension<User>) -> Json<Me> {
     Json(Me {
+        uploads: user.admin && app.uploads.is_some(),
         user: user.name,
         admin: user.admin,
         device: user.device,
@@ -344,6 +351,12 @@ async fn status(State(app): Shared, Extension(user): Extension<User>) -> Result<
         ebooks: count(|b| b.text_type.is_some()),
         both: count(|b| b.duration.is_some() && b.text_type.is_some()),
         users: app.users.keys().cloned().collect(),
+        admins: app
+            .users
+            .iter()
+            .filter(|(_, u)| u.admin)
+            .map(|(name, _)| name.clone())
+            .collect(),
         scanning: scans.scanning,
         scanned: scans.ended,
         problems: scans.problems,
@@ -824,6 +837,362 @@ async fn history(
     Ok(Json(app.db().history(&id, &user.name)?))
 }
 
+/// An id a client made up, written the one way.
+fn own_id(id: &str) -> Result<String> {
+    let id = Uuid::parse_str(id).map(|id| id.to_string());
+    id.map_err(|_| Error::new(StatusCode::UNPROCESSABLE_ENTITY, "the id has to be a UUID"))
+}
+
+#[derive(Deserialize, IntoParams)]
+struct AtQuery {
+    /// When it was deleted on the device: something changed later stays. Now when
+    /// left out.
+    #[param(value_type = Option<String>, format = DateTime)]
+    at: Option<Timestamp>,
+}
+
+impl AtQuery {
+    fn at(&self) -> Timestamp {
+        let now = Timestamp::now();
+        self.at.unwrap_or(now).min(now)
+    }
+}
+
+/// All your bookmarks and highlights, by book and place.
+#[utoipa::path(get, path = "/annotations", tag = "annotations", responses((status = 200, body = [Annotation])))]
+async fn all_annotations(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+) -> Result<Json<Vec<Annotation>>> {
+    Ok(Json(app.db().annotations(&user.name, None)?))
+}
+
+/// Your bookmarks and highlights in a book, by place.
+#[utoipa::path(get, path = "/books/{id}/annotations", tag = "annotations", params(("id" = String, Path)),
+    responses((status = 200, body = [Annotation])))]
+async fn annotations(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<Annotation>>> {
+    Ok(Json(app.db().annotations(&user.name, Some(&id))?))
+}
+
+/// Make or change a bookmark or highlight. The id is a UUID the client makes up, so
+/// sending it again is safe. The latest `changed` wins.
+#[utoipa::path(put, path = "/annotations/{id}", tag = "annotations", params(("id" = String, Path)),
+    request_body = AnnotationUpdate, responses((status = 200, body = AnnotationResult),
+    (status = 410, body = ErrorBody, description = "It was deleted since"), (status = 422, body = ErrorBody)))]
+async fn set_annotation(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+    Body(update): Body<AnnotationUpdate>,
+) -> Result<Json<AnnotationResult>> {
+    let id = own_id(&id)?;
+    let result = app
+        .db()
+        .set_annotation(&user.name, &id, &update, Timestamp::now());
+    let result = answer(result)?;
+    app.announce();
+    Ok(Json(result))
+}
+
+/// Delete a bookmark or highlight.
+#[utoipa::path(delete, path = "/annotations/{id}", tag = "annotations", params(("id" = String, Path), AtQuery),
+    responses((status = 204)))]
+async fn delete_annotation(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+    Params(query): Params<AtQuery>,
+) -> Result<StatusCode> {
+    app.db()
+        .delete_annotation(&user.name, &own_id(&id)?, query.at())?;
+    app.announce();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Your collections and everyone's shared ones, by name.
+#[utoipa::path(get, path = "/collections", tag = "collections", responses((status = 200, body = [Collection])))]
+async fn collections(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+) -> Result<Json<Vec<Collection>>> {
+    Ok(Json(app.db().collections(&user.name)?))
+}
+
+/// A collection with its books.
+#[utoipa::path(get, path = "/collections/{id}", tag = "collections", params(("id" = String, Path)),
+    responses((status = 200, body = CollectionBooks), (status = 404, body = ErrorBody)))]
+async fn collection(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+) -> Result<Json<CollectionBooks>> {
+    let found = app.db().collection(&user.name, &id)?;
+    let (collection, books) = found.ok_or_else(Error::not_found)?;
+    Ok(Json(CollectionBooks { collection, books }))
+}
+
+/// Make or replace a collection. The id is a UUID the client makes up. The latest
+/// `changed` wins. Shared ones can be changed by who made them and by admins.
+#[utoipa::path(put, path = "/collections/{id}", tag = "collections", params(("id" = String, Path)),
+    request_body = CollectionUpdate, responses((status = 200, body = CollectionResult),
+    (status = 403, body = ErrorBody), (status = 410, body = ErrorBody, description = "It was deleted since"),
+    (status = 422, body = ErrorBody)))]
+async fn set_collection(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+    Body(update): Body<CollectionUpdate>,
+) -> Result<Json<CollectionResult>> {
+    let id = own_id(&id)?;
+    let result = app
+        .db()
+        .set_collection(&user.name, user.admin, &id, &update, Timestamp::now());
+    let result = answer(result)?;
+    app.announce();
+    Ok(Json(result))
+}
+
+/// Delete a collection. Its books stay.
+#[utoipa::path(delete, path = "/collections/{id}", tag = "collections", params(("id" = String, Path), AtQuery),
+    responses((status = 204), (status = 403, body = ErrorBody)))]
+async fn delete_collection(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+    Params(query): Params<AtQuery>,
+) -> Result<StatusCode> {
+    let id = own_id(&id)?;
+    answer(
+        app.db()
+            .delete_collection(&user.name, user.admin, &id, query.at()),
+    )?;
+    app.announce();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize, IntoParams)]
+struct SessionsQuery {
+    book: Option<String>,
+    /// Those that started before this. The last one's `started` gets the next page.
+    #[param(value_type = Option<String>, format = DateTime)]
+    before: Option<Timestamp>,
+}
+
+/// When you listened and read, the latest first, 100 at a time.
+#[utoipa::path(get, path = "/sessions", tag = "stats", params(SessionsQuery),
+    responses((status = 200, body = [Session])))]
+async fn sessions(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Params(query): Params<SessionsQuery>,
+) -> Result<Json<Vec<Session>>> {
+    let sessions = app
+        .db()
+        .sessions(&user.name, query.book.as_deref(), query.before)?;
+    Ok(Json(sessions))
+}
+
+/// Say that you listened or read for a while. The id is a UUID the client makes up.
+/// Send it again with the same id as the session goes on.
+#[utoipa::path(put, path = "/sessions/{id}", tag = "stats", params(("id" = String, Path)),
+    request_body = SessionUpdate, responses((status = 204), (status = 404, body = ErrorBody),
+    (status = 422, body = ErrorBody)))]
+async fn set_session(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+    Body(update): Body<SessionUpdate>,
+) -> Result<StatusCode> {
+    let id = own_id(&id)?;
+    let result = app
+        .db()
+        .set_session(&user.name, &user.device, &id, &update, Timestamp::now());
+    answer(result)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Delete a session, such as one that ran while you slept.
+#[utoipa::path(delete, path = "/sessions/{id}", tag = "stats", params(("id" = String, Path)),
+    responses((status = 204), (status = 404, body = ErrorBody)))]
+async fn delete_session(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    if app.db().delete_session(&user.name, &own_id(&id)?)? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(Error::not_found())
+    }
+}
+
+#[derive(Deserialize, IntoParams)]
+struct StatsQuery {
+    /// The first day, such as `2027-01-01`. From the start when left out.
+    #[param(value_type = Option<String>, format = Date)]
+    from: Option<jiff::civil::Date>,
+    /// The last day, included.
+    #[param(value_type = Option<String>, format = Date)]
+    to: Option<jiff::civil::Date>,
+    /// Where days start and end, such as `America/New_York`. UTC when left out.
+    tz: Option<String>,
+}
+
+/// Your time added up, by day and by book, with streaks.
+#[utoipa::path(get, path = "/stats", tag = "stats", params(StatsQuery),
+    responses((status = 200, body = Stats), (status = 422, body = ErrorBody)))]
+async fn stats(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Params(query): Params<StatsQuery>,
+) -> Result<Json<Stats>> {
+    let zone = query.tz.as_deref().unwrap_or("UTC");
+    let zone = jiff::tz::TimeZone::get(zone).map_err(|_| {
+        Error::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("there's no time zone {zone:?}"),
+        )
+    })?;
+    let stats = app
+        .db()
+        .stats(&user.name, query.from, query.to, &zone, Timestamp::now())?;
+    Ok(Json(stats))
+}
+
+/// The library for uploads, for someone who may add to it.
+fn uploads<'a>(app: &'a App, user: &User) -> Result<&'a Uploads> {
+    admin(user)?;
+    app.uploads.as_ref().ok_or_else(|| {
+        Error::new(
+            StatusCode::FORBIDDEN,
+            "uploads are turned off on this server",
+        )
+    })
+}
+
+/// Uploads that aren't finished. Admins only.
+#[utoipa::path(get, path = "/uploads", tag = "uploads", responses((status = 200, body = [Upload])))]
+async fn list_uploads(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+) -> Result<Json<Vec<Upload>>> {
+    Ok(Json(uploads(&app, &user)?.list()?))
+}
+
+/// Start adding a book: say what its files are, then send each, then finish.
+/// Admins only.
+#[utoipa::path(post, path = "/uploads", tag = "uploads", request_body = UploadRequest,
+    responses((status = 200, body = Upload), (status = 403, body = ErrorBody), (status = 422, body = ErrorBody)))]
+async fn start_upload(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Body(request): Body<UploadRequest>,
+) -> Result<Json<Upload>> {
+    let uploads = uploads(&app, &user)?;
+    let known = app.db().on_disk()?;
+    Ok(Json(answer(uploads.start(request, &known))?))
+}
+
+/// How much of an upload has arrived. Admins only.
+#[utoipa::path(get, path = "/uploads/{id}", tag = "uploads", params(("id" = String, Path)),
+    responses((status = 200, body = Upload), (status = 404, body = ErrorBody)))]
+async fn upload(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+) -> Result<Json<Upload>> {
+    Ok(Json(answer(uploads(&app, &user)?.get(&id))?))
+}
+
+#[derive(Deserialize, IntoParams)]
+struct OffsetQuery {
+    /// Where in the file this starts, to go on after it was cut off: its `received`.
+    #[serde(default)]
+    offset: u64,
+}
+
+/// Send a file, by its index, or the rest of one. What arrives is kept if it's cut
+/// off. Admins only.
+#[utoipa::path(put, path = "/uploads/{id}/files/{index}", tag = "uploads",
+    params(("id" = String, Path), ("index" = usize, Path), OffsetQuery),
+    request_body(content = [u8], content_type = "application/octet-stream"),
+    responses((status = 200, body = Upload), (status = 409, body = ErrorBody), (status = 413, body = ErrorBody),
+    (status = 507, body = ErrorBody, description = "The library is full")))]
+async fn upload_file(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path((id, index)): Path<(String, usize)>,
+    Params(query): Params<OffsetQuery>,
+    request: Request,
+) -> Result<Json<Upload>> {
+    let uploads = uploads(&app, &user)?;
+    let (file, mut left) = answer(uploads.open(&id, index, query.offset))?;
+    let mut file = tokio::fs::File::from_std(file);
+    let full = |e: std::io::Error| {
+        if matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded) {
+            Error::new(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "there's no room left in the library",
+            )
+        } else {
+            Error::from(e)
+        }
+    };
+    let mut body = request.into_body().into_data_stream();
+    // An error here is a connection that was lost.
+    while let Some(Ok(chunk)) = body.next().await {
+        let size = chunk.len() as u64;
+        if size > left {
+            file.set_len(query.offset).await?;
+            return Err(Error::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "that's more than its size",
+            ));
+        }
+        file.write_all(&chunk).await.map_err(full)?;
+        left -= size;
+    }
+    file.flush().await.map_err(full)?;
+    Ok(Json(answer(uploads.get(&id))?))
+}
+
+/// Put an upload in the library, and get its book. If something about it is wrong,
+/// it stays, to be deleted or finished later. Admins only.
+#[utoipa::path(post, path = "/uploads/{id}/finish", tag = "uploads", params(("id" = String, Path)),
+    responses((status = 200, body = Book), (status = 404, body = ErrorBody), (status = 409, body = ErrorBody),
+    (status = 422, body = ErrorBody)))]
+async fn finish_upload(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+) -> Result<Json<Book>> {
+    uploads(&app, &user)?;
+    // On its own, so that a client that's gone can't stop it halfway.
+    let worker = app.clone();
+    let work = tokio::spawn(async move { crate::uploads::finish(&worker, &id).await });
+    let book = answer(work.await?)?;
+    changed(&app, &user, &book)
+}
+
+/// Give up on an upload. They go by themselves after a week, too. Admins only.
+#[utoipa::path(delete, path = "/uploads/{id}", tag = "uploads", params(("id" = String, Path)),
+    responses((status = 204), (status = 404, body = ErrorBody)))]
+async fn delete_upload(
+    State(app): Shared,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    if uploads(&app, &user)?.delete(&id)? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(Error::not_found())
+    }
+}
+
 #[derive(Deserialize, IntoParams)]
 struct ChangesQuery {
     /// `next` from the last answer, or 0 for everything.
@@ -893,11 +1262,23 @@ fn user_routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(all_progress))
         .routes(routes!(set_progress, clear_progress))
         .routes(routes!(history))
+        .routes(routes!(all_annotations))
+        .routes(routes!(annotations))
+        .routes(routes!(set_annotation, delete_annotation))
+        .routes(routes!(collections))
+        .routes(routes!(collection, set_collection, delete_collection))
+        .routes(routes!(sessions))
+        .routes(routes!(set_session, delete_session))
+        .routes(routes!(stats))
+        .routes(routes!(list_uploads, start_upload))
+        .routes(routes!(upload, delete_upload))
+        .routes(routes!(finish_upload))
         .routes(routes!(changes))
         .layer(CompressionLayer::new())
         // Not compressed: files are already, and events have to go out at once.
         .routes(routes!(cover, set_cover, reset_cover))
         .routes(routes!(audio))
+        .routes(routes!(upload_file))
         .routes(routes!(text))
         .routes(routes!(events))
         .layer(DefaultBodyLimit::max(LARGEST_COVER))

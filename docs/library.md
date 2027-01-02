@@ -54,6 +54,30 @@ only works within a file system, so not between ZFS datasets.
 Organize after importing from Audiobookshelf, not before: the import finds books by
 where Audiobookshelf has them.
 
+## Uploads
+
+With `uploads = "books"` in the configuration, or `services.play-by-play.uploads` on
+NixOS, admins can add books to that library from their devices. It's off otherwise, and
+the server then can't write to any library.
+
+- An upload becomes one book, in the folder `organize` would give it. The other format
+  of a book that's here goes into its folder.
+
+- It only adds files. If one is there already, the upload is refused.
+
+- Until it's finished, an upload is in `.play-by-play` in the library, which scans skip.
+  It's deleted after a week without progress.
+
+- The server has to be able to write there. On NixOS, use a group from `extraGroups`:
+
+  ```console
+  # chgrp media /srv/media/Books
+  # chmod 2775 /srv/media/Books
+  ```
+
+  The `2` passes the group on to new folders. Do the same for folders in it that
+  uploads should go into, such as a book's that lacks its ebook.
+
 ## What a scan makes of other layouts
 
 - A folder with audio in it is one book, together with folders in it called `CD 1`,
