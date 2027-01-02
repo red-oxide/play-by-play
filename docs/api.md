@@ -19,6 +19,18 @@ at `/api/v1/openapi.json`. This is how they fit together.
 Errors are `{"error": "…"}`, written to be shown. 401 means the token was revoked:
 pair again.
 
+A few devices can wait at once from one address; 429 means to try again later.
+
+## Limits
+
+A body can be 1 MB, a cover 20 MB, and a file what its upload said. A `locator` can be
+16 KB and an `href` 4 KB, a collection 5,000 books, and a book 10,000 chapters. Details
+can be 1,000 characters each and a description 65,000. Anything larger is a 413 or a 422.
+
+A connection is closed after 30 seconds without a request, after 60 without more of a
+body it's sending, and after 15 minutes without reading the answer. A player that was
+paused for that long asks for the rest with a range.
+
 ## Keeping a copy
 
 `GET /changes?since=0` returns the whole library and the reader's progress in pages.

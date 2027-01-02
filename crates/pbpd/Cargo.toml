@@ -12,13 +12,21 @@ repository.workspace   = true
 rust-version.workspace = true
 version.workspace      = true
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow = "1.0.106"
 axum = "0.8.9"
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
-dom_query = "0.30.1"
 getrandom = "0.4.4"
+hyper = { version = "1.13.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.23", features = [
+  "tokio",
+  "server",
+  "server-graceful",
+] }
 id3 = "1.17.6"
 image = { version = "0.25.10", default-features = false, features = [
   "jpeg",
@@ -36,10 +44,12 @@ reqwest = { version = "0.13.6", default-features = false, features = [
 ] }
 roxmltree = "0.21.3"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+rustix = { version = "1.1.7", features = ["fs", "process"] }
 sd-notify = "0.5.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.158"
 sha2 = "0.11.3"
+socket2 = "0.6.7"
 tokio = { version = "1.55.1", features = [
   "fs",
   "io-util",
@@ -52,11 +62,14 @@ tokio = { version = "1.55.1", features = [
 ] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 toml = "1.2.3"
+tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", default-features = false, features = [
   "fs",
   "compression-gzip",
+  "timeout",
 ] }
 tracing = "0.1.45"
+tracing-journald = "0.3.2"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 url = "2.5.9"
 utoipa = "6.0.0"
@@ -66,5 +79,6 @@ zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 http-body-util = "0.1.5"
+rusqlite       = "0.44"
 tempfile       = "3.27.0"
-tower          = { version = "0.5.3", features = ["util"] }
+uuid           = "1"

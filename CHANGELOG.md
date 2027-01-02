@@ -25,4 +25,5 @@ All notable changes to Play by Play. The format follows
   `--undo`.
 - `pbp import-audiobookshelf`, with progress, bookmarks, collections, playlists and
   listening time.
-- `services.play-by-play` for NixOS, with daily backups.
+- `services.play-by-play` for NixOS, with daily backups, a watchdog, and socket activation
+  if you want it.

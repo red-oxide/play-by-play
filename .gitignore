@@ -5,3 +5,7 @@
 result
 result-*
 .direnv
+/fuzz/Cargo.lock
+/fuzz/artifacts
+/fuzz/corpus
+/fuzz/target

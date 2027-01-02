@@ -4,7 +4,10 @@
 //! Takes over from Audiobookshelf: `pbp` reads its database and
 //! sends this, and the server finds the same books here.
 
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::DerefMut,
+};
 
 use anyhow::Result;
 use jiff::Timestamp;
@@ -106,10 +109,14 @@ pub struct Imported {
 
 const DEVICE: &str = "Audiobookshelf";
 
-pub fn run(db: &mut Db, import: &Import, now: Timestamp) -> Result<ImportReport> {
+/// `db` is locked for a book at a time, so the server keeps answering meanwhile.
+pub fn run<D>(db: impl Fn() -> D, import: &Import, now: Timestamp) -> Result<ImportReport>
+where
+    D: DerefMut<Target = Db>,
+{
     // The formats each book here is in, and the details its files give.
     let mut here: BTreeMap<String, Vec<OnDisk>> = BTreeMap::new();
-    for edition in db.on_disk()? {
+    for edition in db().on_disk()? {
         here.entry(edition.book.clone()).or_default().push(edition);
     }
     let mut by_path: HashMap<String, &String> = HashMap::new();
@@ -151,7 +158,15 @@ pub fn run(db: &mut Db, import: &Import, now: Timestamp) -> Result<ImportReport>
         };
         if let Some(id) = found {
             let formats: Vec<Format> = here[id].iter().map(|e| e.format).collect();
-            one(db, id, &formats, book, import.dry_run, now, &mut done)?;
+            one(
+                &mut db(),
+                id,
+                &formats,
+                book,
+                import.dry_run,
+                now,
+                &mut done,
+            )?;
         }
         results.push(done);
     }
@@ -159,7 +174,7 @@ pub fn run(db: &mut Db, import: &Import, now: Timestamp) -> Result<ImportReport>
         books: results,
         ..ImportReport::default()
     };
-    lists(db, import, now, &mut report)?;
+    lists(&mut db(), import, now, &mut report)?;
     Ok(report)
 }
 

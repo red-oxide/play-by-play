@@ -27,6 +27,7 @@ use crate::{
     audio,
     db::{Answer, OnDisk, Refusal},
     details::{self, Edits},
+    files::{self, Library},
     model::{Details, Format, Upload, UploadFile, UploadRequest},
     organize::{book_format, names, person, safe},
     scan,
@@ -34,6 +35,8 @@ use crate::{
 
 /// The most files in one upload.
 const MOST_FILES: usize = 2000;
+/// The most uploads that aren't finished.
+const MOST_UPLOADS: usize = 100;
 /// The largest file.
 const LARGEST: u64 = 20 * 1024 * 1024 * 1024;
 /// Uploads nobody finished are deleted after this long without anything new.
@@ -145,6 +148,13 @@ impl Uploads {
 
     /// Makes room for an upload.
     pub fn start(&self, request: UploadRequest, known: &[OnDisk]) -> Answer<Upload> {
+        if request.files.len() > MOST_FILES {
+            return invalid("that's too many files");
+        }
+        // Each keeps room in the library for a week.
+        if self.list()?.len() >= MOST_UPLOADS {
+            return conflict("there are too many unfinished uploads: finish or delete some");
+        }
         let mut names = HashSet::new();
         let mut files = Vec::new();
         for file in request.files {
@@ -165,9 +175,6 @@ impl Uploads {
                 name,
                 size: file.size,
             });
-        }
-        if files.len() > MOST_FILES {
-            return invalid("that's too many files");
         }
         if !files
             .iter()
@@ -380,7 +387,7 @@ impl Uploads {
             }
             moves.push((from.join(&file.name), target));
         }
-        self.make_moves(&to, &moves)?;
+        self.make_moves(&moves)?;
         fs::remove_dir_all(&folder)?;
         let book = moves.iter().find(|(from, _)| book_format(from).is_some());
         Ok(Ok(Placed {
@@ -409,22 +416,22 @@ impl Uploads {
     }
 
     /// Makes all of the moves, or none.
-    fn make_moves(&self, to: &Path, moves: &[(PathBuf, PathBuf)]) -> Result<()> {
-        // Whoever can read the library can read these. New folders are like the
-        // one they're in by themselves, if that passes its group on.
+    fn make_moves(&self, moves: &[(PathBuf, PathBuf)]) -> Result<()> {
+        // Whoever can read the library can read these.
         let mode = fs::metadata(&self.root)?.permissions().mode() & 0o666;
-        fs::create_dir_all(to)?;
+        let library = Library::open(&self.root)?;
         for (done, (from, to)) in moves.iter().enumerate() {
             let step = || -> std::io::Result<()> {
-                fs::set_permissions(from, fs::Permissions::from_mode(mode))?;
-                File::open(from)?.sync_all()?;
-                fs::rename(from, to)
+                let file = files::open(from)?;
+                file.set_permissions(fs::Permissions::from_mode(mode))?;
+                file.sync_all()?;
+                library.take(&library, from, to)
             };
             if let Err(e) = step() {
                 for (from, to) in &moves[..done] {
-                    let _ = fs::rename(to, from);
+                    let _ = library.take(&library, to, from);
                 }
-                let _ = fs::remove_dir(to.parent().unwrap_or(to));
+                library.tidy(to);
                 return Err(e).with_context(|| format!("moving {}", to.display()));
             }
         }

@@ -14,6 +14,7 @@ _: {
         packages = [
           config.treefmt.build.wrapper
           pkgs.cargo-deny
+          pkgs.cargo-tarpaulin
           pkgs.just
           pkgs.reuse
         ];

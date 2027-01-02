@@ -12,6 +12,9 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use super::{Answer, Db, Refusal, SUMMARY, json, next_seq, summary, text, time};
 use crate::model::{BookSummary, Collection, CollectionResult, CollectionUpdate};
 
+/// The most books in one.
+const MOST_BOOKS: usize = 5000;
+
 fn stored(row: &Row) -> rusqlite::Result<Collection> {
     Ok(Collection {
         id: row.get("id")?,
@@ -172,6 +175,9 @@ impl Db {
             .is_some_and(|d| d.chars().count() > 20_000)
         {
             return invalid("its description is too long");
+        }
+        if update.books.len() > MOST_BOOKS {
+            return invalid("that's too many books for a collection");
         }
         let mut seen = HashSet::new();
         let mut books = update.books.clone();

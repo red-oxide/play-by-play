@@ -16,6 +16,10 @@ scan_interval = 900
 # Whether new devices can ask to pair.
 pairing = true
 
+# Whether a proxy in front of it adds the client's address to X-Forwarded-For. Each
+# address can only have a few devices waiting to pair.
+behind_proxy = false
+
 # The Audible store to look audiobooks up in: us, ca, uk, au, fr, de, jp, it, in
 # or es.
 audible_region = "us"

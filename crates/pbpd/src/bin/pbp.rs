@@ -7,6 +7,7 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    process::ExitCode,
 };
 
 use anyhow::{Context, Result, bail};
@@ -15,12 +16,26 @@ use jiff::Timestamp;
 use pbpd::{
     audiobookshelf,
     control::{AddDevice, Backup, Shelves},
+    files,
     import::{Import, ImportReport},
+    lookup::LARGEST_COVER,
     model::*,
     organize::{self, Step},
 };
 use reqwest::{Client, Method, RequestBuilder};
 use serde::de::DeserializeOwned;
+
+/// Prints a line. Titles, paths and problems come from files that could be anyone's, so
+/// they don't get to send commands to the terminal of whoever runs this, which is root.
+macro_rules! say {
+    ($($text:tt)*) => {
+        println!("{}", plain(&format!($($text)*)))
+    };
+}
+
+fn plain(text: &str) -> String {
+    text.replace(|c: char| c.is_control() && c != '\n', "\u{fffd}")
+}
 
 /// Manage a running pbpd. Run it as root, or as the server's user.
 #[derive(Parser)]
@@ -182,7 +197,7 @@ impl Server {
             },
             many => {
                 for book in many.iter().take(20) {
-                    println!("{}", describe(book));
+                    say!("{}", describe(book));
                 }
                 bail!("{book:?} fits {} books: say which by its id", many.len());
             }
@@ -230,8 +245,17 @@ fn describe(book: &BookSummary) -> String {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
-    let args = Args::parse();
+async fn main() -> ExitCode {
+    match run(Args::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(problem) => {
+            eprintln!("Error: {}", plain(&format!("{problem:#}")));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(args: Args) -> Result<()> {
     let server = Server(Client::builder().unix_socket(args.socket).build()?);
     match args.command {
         Command::Status => status(&server.get("/api/v1/status").await?),
@@ -239,15 +263,15 @@ async fn main() -> Result<()> {
             server
                 .send(server.ask(Method::POST, "/api/v1/scan"))
                 .await?;
-            println!("Looking. `pbp status` shows how it went.");
+            say!("Looking. `pbp status` shows how it went.");
         }
         Command::Pairings => {
             let pairings: Vec<Pairing> = server.get("/api/v1/pairings").await?;
             for pairing in &pairings {
-                println!("{}  {}", pairing.code, pairing.name);
+                say!("{}  {}", pairing.code, pairing.name);
             }
             if pairings.is_empty() {
-                println!("No devices are waiting.");
+                say!("No devices are waiting.");
             }
         }
         Command::Approve { code, user } => {
@@ -255,21 +279,23 @@ async fn main() -> Result<()> {
             server
                 .send(server.ask(Method::POST, &path).json(&Approval { user }))
                 .await?;
-            println!("Approved.");
+            say!("Approved.");
         }
         Command::Refuse { code } => {
             let path = format!("/api/v1/pairings/{}", segment(&code));
             server.send(server.ask(Method::DELETE, &path)).await?;
-            println!("Refused.");
+            say!("Refused.");
         }
         Command::Devices => {
             for device in server.get::<Vec<Device>>("/api/v1/devices").await? {
                 let seen = device
                     .seen
                     .map_or("never".to_owned(), |s| s.strftime("%Y-%m-%d").to_string());
-                println!(
+                say!(
                     "{:>4}  {}'s {}, last seen {seen}",
-                    device.id, device.user, device.name
+                    device.id,
+                    device.user,
+                    device.name
                 );
             }
         }
@@ -277,17 +303,17 @@ async fn main() -> Result<()> {
             let request = server
                 .ask(Method::POST, "/control/devices")
                 .json(&AddDevice { name, user });
-            println!("{}", server.json::<NewDevice>(request).await?.token);
+            say!("{}", server.json::<NewDevice>(request).await?.token);
         }
         Command::Revoke { id } => {
             server
                 .send(server.ask(Method::DELETE, &format!("/api/v1/devices/{id}")))
                 .await?;
-            println!("Revoked.");
+            say!("Revoked.");
         }
         Command::Books { words } => {
             for book in server.search(&words.join(" ")).await? {
-                println!("{}", describe(&book));
+                say!("{}", describe(&book));
             }
         }
         Command::Lookup {
@@ -320,10 +346,10 @@ async fn main() -> Result<()> {
                 line += &one
                     .duration
                     .map_or(String::new(), |d| format!(", {}", length(d)));
-                println!("{line}");
+                say!("{line}");
             }
             if found.is_empty() {
-                println!("Nothing like it. Try --title and --author.");
+                say!("Nothing like it. Try --title and --author.");
             }
         }
         Command::Match {
@@ -350,7 +376,7 @@ async fn main() -> Result<()> {
                 .ask(Method::POST, &format!("/api/v1/books/{book}/match"))
                 .json(&body);
             let book: Book = server.json(request).await?;
-            println!(
+            say!(
                 "It's now {} by {}.",
                 book.details.title,
                 book.details.authors.join(", ")
@@ -364,12 +390,12 @@ async fn main() -> Result<()> {
                 Some(MatchedBy::Chapters) => "by their chapters",
                 _ => "only by length, so switching between them can be pages off",
             };
-            println!("They're one book now, matched {by}.");
+            say!("They're one book now, matched {by}.");
         }
         Command::Split { book } => {
             let book = server.find(&book).await?;
             let request = server.ask(Method::POST, &format!("/api/v1/books/{book}/split"));
-            println!(
+            say!(
                 "The ebook is now {}.",
                 server.json::<Book>(request).await?.id
             );
@@ -402,28 +428,31 @@ async fn main() -> Result<()> {
             let request = server
                 .ask(Method::POST, "/control/backup")
                 .json(&Backup { keep });
-            println!("{}", server.json::<PathBuf>(request).await?.display());
+            say!("{}", server.json::<PathBuf>(request).await?.display());
         }
     }
     Ok(())
 }
 
 fn status(status: &Status) {
-    println!("pbpd {}", status.version);
-    println!(
+    say!("pbpd {}", status.version);
+    say!(
         "{} books: {} with audio, {} with text, {} with both",
-        status.books, status.audiobooks, status.ebooks, status.both
+        status.books,
+        status.audiobooks,
+        status.ebooks,
+        status.both
     );
-    println!("Users: {}", status.users.join(", "));
+    say!("Users: {}", status.users.join(", "));
     match status.scanned {
-        _ if status.scanning => println!("Scanning now"),
-        Some(at) => println!("Last scanned {}", at.strftime("%Y-%m-%d %H:%M UTC")),
-        None => println!("Not scanned yet"),
+        _ if status.scanning => say!("Scanning now"),
+        Some(at) => say!("Last scanned {}", at.strftime("%Y-%m-%d %H:%M UTC")),
+        None => say!("Not scanned yet"),
     }
     if !status.problems.is_empty() {
-        println!("Couldn't be read:");
+        say!("Couldn't be read:");
         for problem in &status.problems {
-            println!("  {problem}");
+            say!("  {problem}");
         }
     }
 }
@@ -452,8 +481,8 @@ async fn import(server: &Server, database: &Path, users: &[String], dry_run: boo
     }
     for (theirs, books) in &library.users {
         match names.get(theirs) {
-            Some(here) => println!("{theirs} is {here} here, with a place in {books} books"),
-            None => println!(
+            Some(here) => say!("{theirs} is {here} here, with a place in {books} books"),
+            None => say!(
                 "{theirs} is left out, with a place in {books} books: use --user {theirs}=SOMEONE"
             ),
         }
@@ -493,7 +522,7 @@ async fn import(server: &Server, database: &Path, users: &[String], dry_run: boo
     let (mut bookmarks, mut sessions) = (0, 0);
     for ((book, result), cover) in import.books.iter().zip(&report.books).zip(&library.covers) {
         let Some(id) = &result.book else {
-            println!("Not here: {} ({})", book.details.title, book.path);
+            say!("Not here: {} ({})", book.details.title, book.path);
             continue;
         };
         found += 1;
@@ -501,24 +530,24 @@ async fn import(server: &Server, database: &Path, users: &[String], dry_run: boo
         bookmarks += result.bookmarks;
         sessions += result.sessions;
         for problem in &result.problems {
-            println!("{}: {problem}", book.details.title);
+            say!("{}: {problem}", book.details.title);
         }
         // Those next to the book are found by scans.
         let cover = cover.as_ref().filter(|c| !c.starts_with(&book.path));
         if let Some(path) = cover.filter(|_| !dry_run) {
             match bring_cover(server, id, path).await {
                 Ok(new) => covers += usize::from(new),
-                Err(e) => println!("{}: its cover: {e:#}", book.details.title),
+                Err(e) => say!("{}: its cover: {e:#}", book.details.title),
             }
         }
     }
     for problem in &report.problems {
-        println!("{problem}");
+        say!("{problem}");
     }
     let total = import.books.len();
     let lists = report.collections;
-    println!("{found} of {total} books are here.");
-    println!(
+    say!("{found} of {total} books are here.");
+    say!(
         "{} {places} places, {bookmarks} bookmarks, {lists} collections, {sessions} listening \
          sessions{}",
         if dry_run { "Would take" } else { "Took" },
@@ -533,7 +562,8 @@ async fn import(server: &Server, database: &Path, users: &[String], dry_run: boo
 
 /// Sets a cover, unless it's the one the book has.
 async fn bring_cover(server: &Server, id: &str, path: &Path) -> Result<bool> {
-    let image = fs::read(path).with_context(|| path.display().to_string())?;
+    // The database says where it is, so it could be anything.
+    let image = files::read(path, LARGEST_COVER).with_context(|| path.display().to_string())?;
     let address = format!("/api/v1/books/{id}/cover");
     if let Ok(now) = server.send(server.ask(Method::GET, &address)).await
         && now.bytes().await? == image
@@ -558,20 +588,20 @@ fn organize(shelves: &Shelves, into: Option<&str>, logs: Option<&PathBuf>) -> Re
     for step in &plan.steps {
         match step {
             Step::Move { from, to } => {
-                println!("{}\n  -> {}", short(from, shelves), short(to, shelves))
+                say!("{}\n  -> {}", short(from, shelves), short(to, shelves))
             }
-            Step::Write { path, .. } => println!("new: {}", short(path, shelves)),
+            Step::Write { path, .. } => say!("new: {}", short(path, shelves)),
         }
     }
     for (path, why) in &plan.skipped {
-        println!("Left alone: {}: {why}", short(path, shelves));
+        say!("Left alone: {}: {why}", short(path, shelves));
     }
     let moves = plan
         .steps
         .iter()
         .filter(|s| matches!(s, Step::Move { .. }))
         .count();
-    println!(
+    say!(
         "{} in place, {moves} files to move, {} left alone",
         plan.in_place,
         plan.skipped.len()
@@ -580,7 +610,7 @@ fn organize(shelves: &Shelves, into: Option<&str>, logs: Option<&PathBuf>) -> Re
         return Ok(());
     }
     let Some(logs) = logs else {
-        println!("Nothing was moved. Run it again with --apply to do this.");
+        say!("Nothing was moved. Run it again with --apply to do this.");
         return Ok(());
     };
     fs::create_dir_all(logs).with_context(|| format!("making {}", logs.display()))?;
@@ -593,12 +623,12 @@ fn organize(shelves: &Shelves, into: Option<&str>, logs: Option<&PathBuf>) -> Re
         fs::File::create_new(&log).with_context(|| format!("making {}", log.display()))?;
     let roots: Vec<PathBuf> = shelves.libraries.values().cloned().collect();
     let done = organize::apply(&plan.steps, &roots, &mut file);
-    println!(
+    say!(
         "To move everything back: pbp organize --undo {}",
         log.display()
     );
     done?;
-    println!("Done.");
+    say!("Done.");
     Ok(())
 }
 
@@ -607,11 +637,11 @@ fn take_back(shelves: &Shelves, log: &Path) -> Result<()> {
     let roots: Vec<PathBuf> = shelves.libraries.values().cloned().collect();
     let (moved, left) = organize::undo(&text, &roots)?;
     for path in &left {
-        println!(
+        say!(
             "Left alone, as something else is where it was: {}",
             path.display()
         );
     }
-    println!("Moved {moved} files back.");
+    say!("Moved {moved} files back.");
     Ok(())
 }

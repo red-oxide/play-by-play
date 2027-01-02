@@ -36,6 +36,8 @@
               enable = true;
               libraries.books = "/srv/Books";
               uploads = "books";
+              socketActivation = true;
+              watchdogSec = 10;
               extraGroups = [ "media" ];
               users = {
                 chris.admin = true;
@@ -52,8 +54,12 @@
                     f" -H 'Content-Type: application/json' {' '.join(options)}"
                 ))
 
-            machine.wait_for_unit("play-by-play.service")
+            # The first connection starts it.
+            machine.wait_for_unit("play-by-play.socket")
+            machine.fail("systemctl is-active play-by-play.service")
             machine.succeed("curl -sf localhost:8490/health")
+            machine.wait_for_unit("play-by-play.service")
+            print(machine.succeed("systemd-analyze security --no-pager --threshold=15 play-by-play.service"))
             machine.fail("curl -sf localhost:8490/api/v1/books")
             token = machine.succeed("pbp add-device phone --user chris").strip()
 
@@ -77,8 +83,10 @@
             # Moved by root, still readable, and the place is kept.
             machine.succeed("pbp organize --apply")
             machine.succeed("test -f /srv/Books/Emma/Emma.m4b")
-            machine.succeed("systemctl restart play-by-play.service")
+            # Nobody is refused meanwhile, and systemd hears how it's going.
+            machine.succeed("systemctl restart play-by-play.service & curl -sf localhost:8490/health; wait")
             machine.wait_for_unit("play-by-play.service")
+            machine.wait_until_succeeds("systemctl status play-by-play.service | grep 'Status: \"1 books'")
             machine.wait_until_succeeds("pbp status | grep 'Last scanned'")
             assert api(f"/books/{book}")["progress"]["audio"] == 30
             assert "Couldn't" not in machine.succeed("pbp status")
@@ -94,6 +102,23 @@
             assert owner == ["media", "660"], owner
             machine.succeed("test -g /srv/Books/Persuasion")
             machine.fail("test -e /srv/Books/.play-by-play")
+
+            # A link in the library leads nowhere, for the server and for root.
+            machine.succeed("ln -s /etc '/srv/Books/Northanger Abbey'")
+            machine.succeed("ffmpeg -loglevel error -f lavfi -i sine=d=5 -metadata album='Northanger Abbey' /srv/Books/n.mp3")
+            machine.succeed("pbp scan")
+            machine.wait_until_succeeds("pbp books | grep Northanger")
+            machine.fail("pbp organize --apply")
+            machine.succeed("test -f /srv/Books/n.mp3", "test ! -e '/etc/Northanger Abbey.mp3'")
+
+            # One that hangs is restarted.
+            before = machine.succeed("systemctl show -P MainPID play-by-play.service").strip()
+            machine.succeed(f"kill -STOP {before}")
+            machine.wait_until_succeeds(
+                f"curl -sf -m 2 localhost:8490/health && test $(systemctl show -P MainPID play-by-play.service) != {before}"
+            )
+            machine.succeed("journalctl -u play-by-play.service | grep -i watchdog")
+            machine.succeed("journalctl -t pbpd -p info | grep 'listening on'")
 
             machine.succeed("systemctl start play-by-play-backup.service")
             machine.succeed("ls /var/lib/private/play-by-play/backups/*.db")

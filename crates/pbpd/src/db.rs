@@ -9,6 +9,7 @@ mod collections;
 mod sessions;
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -180,6 +181,8 @@ const MIGRATIONS: &[&str] = &[
 
 /// Most changes sent at once.
 const PAGE: i64 = 500;
+/// How many places matched by hand are kept for a book: the newest.
+const MOST_PLACES: i64 = 100;
 /// Places kept to go back to, for each reader and book.
 const HISTORY: i64 = 50;
 /// Coming back after this long starts a new sitting, in milliseconds.
@@ -683,6 +686,15 @@ impl Db {
         Ok(Ok(before))
     }
 
+    /// The covers that were set and are still some book's.
+    pub fn covers_in_use(&self) -> Result<HashSet<String>> {
+        let mut query = self
+            .0
+            .prepare("SELECT cover FROM books WHERE cover IS NOT NULL")?;
+        let rows = query.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Changes details; null takes an edit back.
     pub fn edit(&mut self, id: &str, changes: Edits) -> Answer<()> {
         let tx = self.0.transaction()?;
@@ -741,6 +753,11 @@ impl Db {
                     .iter()
                     .all(|c| (0.0..audio.duration).contains(&c.start))
         };
+        let long = |c: &Chapter| c.title.chars().count() > 1000;
+        if chapters.is_some_and(|c| c.len() > audio::MOST_CHAPTERS || c.iter().any(long)) {
+            let problem = "that's too many chapters, or one has too long a title";
+            return Ok(Err(Refusal::Invalid(problem.to_owned())));
+        }
         if chapters.is_some_and(|c| !in_order(c)) {
             let problem = "chapters have to be in order and start before the book ends";
             return Ok(Err(Refusal::Invalid(problem.to_owned())));
@@ -923,6 +940,11 @@ impl Db {
             "INSERT INTO places (book, audio, offset) VALUES (?, ?, ?)",
             params![id, place.audio, offset],
         )?;
+        tx.execute(
+            "DELETE FROM places WHERE book = ?1 AND id NOT IN
+                (SELECT id FROM places WHERE book = ?1 ORDER BY id DESC LIMIT ?2)",
+            params![id, MOST_PLACES],
+        )?;
         refresh(&tx, id)?;
         tx.commit()?;
         Ok(Ok(()))
@@ -988,6 +1010,9 @@ impl Db {
             return Ok(Err(Refusal::NotFound));
         }
         let invalid = |problem: &str| Ok(Err(Refusal::Invalid(problem.to_owned())));
+        if update.text.as_ref().is_some_and(TextPlace::is_too_long) {
+            return invalid("that place's href or locator is too long");
+        }
         // A clock that's ahead would win over every other device until then.
         let at = update.at.unwrap_or(now).min(now).as_millisecond();
         let (format, fraction, at_end) = match (update.audio, &update.text, &editions) {
@@ -1094,7 +1119,11 @@ impl Db {
                 user,
                 id,
                 format.name(),
-                update.audio,
+                // Lengths are rounded differently by different players.
+                update
+                    .audio
+                    .zip(editions.audio.as_ref())
+                    .map(|(at, audio)| at.min(audio.duration)),
                 update.text.as_ref().map(text).transpose()?,
                 fraction,
                 reading.map_or(at, |b| b.started),
@@ -1772,6 +1801,15 @@ mod tests {
             .unwrap();
         assert!(stale.is_err());
         assert!(set(&mut db, &id, "phone", &heard(1.0, 60)).accepted);
+    }
+
+    #[test]
+    fn nobody_is_past_the_end() {
+        let (mut db, id) = both();
+        let end = db.book(&id, "").unwrap().unwrap().audio.unwrap().duration;
+        let result = set(&mut db, &id, "phone", &heard(end + 0.5, 1));
+        assert_eq!(result.progress.audio, Some(end));
+        assert!(result.progress.finished.is_some());
     }
 
     #[test]

@@ -23,6 +23,10 @@ pub struct Alignment {
 /// the text. Forewords, notes and samples of the next book shift them a bit.
 const MOST_APART: f64 = 0.25;
 
+/// The most pairs of a chapter and a heading to compare, as it takes memory for
+/// each. Two thousand of both is more than any real book has.
+const MOST_PAIRS: usize = 4_000_000;
+
 impl Alignment {
     /// None without a length on both sides. `by_hand` are places readers matched,
     /// oldest first.
@@ -249,6 +253,9 @@ fn likeness(a: &Name, b: &Name) -> f64 {
 #[allow(clippy::cast_precision_loss)]
 fn matches(duration: f64, chapters: &[Chapter], index: &TextIndex) -> Vec<(usize, usize)> {
     let headings = &index.headings;
+    if chapters.len().saturating_mul(headings.len()) > MOST_PAIRS {
+        return Vec::new();
+    }
     let audio: Vec<Name> = chapters.iter().map(|c| name(&c.title)).collect();
     let text: Vec<Name> = headings.iter().map(|h| name(&h.title)).collect();
     let score = |c: usize, h: usize| {
@@ -423,6 +430,23 @@ mod tests {
         near(map.to_text(25.0), 250.0);
         assert!(Alignment::new(100.0, &audio, &TextIndex::default(), &[]).is_none());
         assert!(Alignment::new(0.0, &audio, &text, &[]).is_none());
+    }
+
+    #[test]
+    fn more_chapters_than_a_book_has_arent_compared() {
+        let names: Vec<String> = (0..10_000).map(|i| format!("Chapter {i}")).collect();
+        let audio: Vec<_> = names
+            .iter()
+            .zip(0_u32..)
+            .map(|(n, i)| (n.as_str(), f64::from(i)))
+            .collect();
+        let text: Vec<_> = names
+            .iter()
+            .zip(0..)
+            .map(|(n, i)| (n.as_str(), 0, i))
+            .collect();
+        let map = Alignment::new(10_000.0, &chapters(&audio), &index(10_000, &text), &[]).unwrap();
+        assert_eq!(map.matched_by, MatchedBy::Length);
     }
 
     #[test]

@@ -9,9 +9,24 @@ use std::{cmp::Ordering, collections::HashSet, path::Path};
 use anyhow::{Result, bail};
 use serde_json::{Map, Value};
 
-use crate::model::{Details, Series};
+use crate::{
+    html::{self, Piece, unescape},
+    model::{Details, Series},
+};
 
 pub type Edits = Map<String, Value>;
+
+/// The most of a description that's read, in bytes.
+const LONGEST_DESCRIPTION: usize = 64 * 1024;
+/// The longest any other detail can be, in characters, and the most of each.
+const LONGEST: usize = 1000;
+const MOST: usize = 200;
+
+fn shorten(text: &mut String, most: usize) {
+    if let Some((end, _)) = text.char_indices().nth(most) {
+        text.truncate(end);
+    }
+}
 
 impl Details {
     /// Fills in what's missing from another source.
@@ -38,6 +53,36 @@ impl Details {
         self
     }
 
+    /// Cut to sizes that are fine to send in a list: files can say anything.
+    pub fn within_reason(mut self) -> Details {
+        fn list<T>(values: &mut Vec<T>, text: impl Fn(&mut T) -> &mut String) {
+            values.truncate(MOST);
+            for value in values {
+                shorten(text(value), LONGEST);
+            }
+        }
+        shorten(&mut self.title, LONGEST);
+        list(&mut self.authors, |a| a);
+        list(&mut self.narrators, |n| n);
+        list(&mut self.genres, |g| g);
+        list(&mut self.series, |s| &mut s.name);
+        let numbers = self.series.iter_mut().map(|s| &mut s.number);
+        let others = [
+            &mut self.subtitle,
+            &mut self.publisher,
+            &mut self.language,
+            &mut self.isbn,
+            &mut self.asin,
+        ];
+        for text in numbers.chain(others).flatten() {
+            shorten(text, LONGEST);
+        }
+        if let Some(description) = &mut self.description {
+            shorten(description, LONGEST_DESCRIPTION);
+        }
+        self
+    }
+
     /// With the edits on top. Fails when one isn't a detail or has a wrong type.
     pub fn with(&self, edits: &Edits) -> Result<Details> {
         let Value::Object(mut all) = serde_json::to_value(self)? else {
@@ -48,7 +93,17 @@ impl Details {
         if details.title.trim().is_empty() {
             bail!("a book needs a title");
         }
+        if edits
+            .keys()
+            .any(|k| details.part(k) != details.clone().within_reason().part(k))
+        {
+            bail!("one of those is too long");
+        }
         Ok(details)
+    }
+
+    fn part(&self, key: &str) -> Option<Value> {
+        serde_json::to_value(self).ok()?.get(key).cloned()
     }
 
     /// The details `self` has that differ from `other`, as edits to it.
@@ -200,14 +255,23 @@ pub fn isbn(text: &str) -> Option<String> {
 
 /// The text of a description that may be HTML.
 pub fn plain_text(text: &str) -> Option<String> {
+    let mut end = text.len().min(LONGEST_DESCRIPTION);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
     let text = if text.contains('<') || text.contains('&') {
-        let broken = text
-            .replace("</p>", "</p>\n\n")
-            .replace("</div>", "</div>\n\n")
-            .replace("<br", "\n<br");
-        dom_query::Document::from(broken).text().to_string()
+        let mut plain = String::new();
+        for piece in html::pieces(&text[..end]) {
+            match piece {
+                Piece::Text(text) => plain.push_str(&unescape(text)),
+                Piece::Open(tag) if tag.name.eq_ignore_ascii_case("br") => plain.push('\n'),
+                Piece::Close("p" | "div" | "P" | "DIV") => plain.push_str("\n\n"),
+                _ => {}
+            }
+        }
+        plain
     } else {
-        text.replace("\r\n", "\n")
+        text[..end].replace("\r\n", "\n")
     };
     let mut paragraphs: Vec<String> = Vec::new();
     let mut new = true;

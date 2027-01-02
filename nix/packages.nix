@@ -49,12 +49,31 @@ _: {
         default = play-by-play;
       };
 
-      checks.clippy = craneLib.cargoClippy (
-        commonArgs
-        // {
-          inherit cargoArtifacts;
-          cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";
-        }
-      );
+      checks = {
+        clippy = craneLib.cargoClippy (
+          commonArgs
+          // {
+            inherit cargoArtifacts;
+            cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";
+          }
+        );
+      }
+      // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        # Line coverage, as `just coverage` measures it, which has to stay at 90% or
+        # more. The instrumented build shares nothing with the others.
+        coverage = craneLib.cargoTarpaulin (
+          commonArgs
+          // {
+            cargoArtifacts = null;
+            doInstallCargoArtifacts = false;
+            # The code as written, not as optimized away.
+            CARGO_PROFILE = "dev";
+            cargoExtraArgs = "--locked --workspace";
+            cargoTarpaulinExtraArgs = "--engine llvm --fail-under 90 --skip-clean --out xml --output-dir $out";
+            # Tarpaulin runs the tests in the build phase.
+            nativeBuildInputs = [ pkgs.cacert ];
+          }
+        );
+      };
     };
 }

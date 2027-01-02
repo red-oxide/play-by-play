@@ -8,7 +8,10 @@
 //! then collects its token, once. Only hashes of tokens are stored; requests are
 //! kept in memory for ten minutes.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::{
+    net::IpAddr,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 
 use sha2::{Digest, Sha256};
 
@@ -18,8 +21,10 @@ use crate::{
 };
 
 pub const EXPIRES_IN: i64 = 10 * 60;
-/// Most requests waiting at once.
+/// Most requests waiting at once, and from one address, so that a stranger can't
+/// fill up the list.
 const MOST: usize = 50;
+const MOST_EACH: usize = 3;
 /// No 0/O or 1/I, so codes survive being read aloud.
 const LETTERS: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -44,6 +49,15 @@ pub fn device_name(name: &str) -> Option<String> {
     valid.then(|| name.to_owned())
 }
 
+/// What one client has: an IPv4 address, or the first half of an IPv6 one, as most
+/// have every address with theirs.
+fn network(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6((v6.to_bits() & !u128::from(u64::MAX)).into()),
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
 fn tidy(code: &str) -> String {
     code.chars()
         .filter(char::is_ascii_alphanumeric)
@@ -57,6 +71,7 @@ struct Request {
     poll_id: String,
     asked: i64,
     approved: Option<NewDevice>,
+    from: Option<IpAddr>,
 }
 
 #[derive(Default)]
@@ -77,9 +92,13 @@ impl Pairings {
     }
 
     /// None when too many are waiting.
-    pub fn start(&self, name: String, now: i64) -> Option<PairStart> {
+    pub fn start(&self, name: String, from: Option<IpAddr>, now: i64) -> Option<PairStart> {
+        let from = from.map(network);
         let mut requests = self.current(now);
-        if requests.len() >= MOST {
+        let same = requests
+            .iter()
+            .filter(|r| r.from == from && r.approved.is_none());
+        if requests.len() >= MOST || (from.is_some() && same.count() >= MOST_EACH) {
             return None;
         }
         let letters = random::<6>().map(|b| LETTERS[usize::from(b) % LETTERS.len()] as char);
@@ -92,6 +111,7 @@ impl Pairings {
             poll_id: poll_id.clone(),
             asked: now,
             approved: None,
+            from,
         });
         Some(PairStart {
             code,
@@ -166,7 +186,7 @@ mod tests {
     #[test]
     fn a_token_is_collected_once() {
         let pairings = Pairings::default();
-        let start = pairings.start("Phone".into(), 0).unwrap();
+        let start = pairings.start("Phone".into(), None, 0).unwrap();
         assert!(matches!(pairings.poll(&start.poll_id, 1), Poll::Waiting));
         let typed = start.code.to_lowercase().replace('-', " ");
         let ok = |_: &str, _: &str| Ok::<_, ()>(());
@@ -183,11 +203,27 @@ mod tests {
     fn requests_expire_and_are_limited() {
         let pairings = Pairings::default();
         for _ in 0..MOST {
-            assert!(pairings.start("x".into(), 0).is_some());
+            assert!(pairings.start("x".into(), None, 0).is_some());
         }
-        assert!(pairings.start("x".into(), 0).is_none());
-        let start = pairings.start("x".into(), EXPIRES_IN).unwrap();
+        assert!(pairings.start("x".into(), None, 0).is_none());
+        let start = pairings.start("x".into(), None, EXPIRES_IN).unwrap();
         assert_eq!(pairings.waiting(EXPIRES_IN).len(), 1);
         assert!(pairings.refuse(&start.code, EXPIRES_IN));
+    }
+
+    #[test]
+    fn one_client_cant_take_every_place() {
+        let pairings = Pairings::default();
+        let from = |address: &str| pairings.start("x".into(), Some(address.parse().unwrap()), 0);
+        for host in 1..=3 {
+            assert!(from(&format!("2001:db8::{host}")).is_some());
+        }
+        assert!(from("2001:db8::ffff").is_none());
+        assert!(from("2001:db8:0:1::1").is_some());
+        for _ in 0..3 {
+            assert!(from("192.0.2.1").is_some());
+        }
+        assert!(from("::ffff:192.0.2.1").is_none());
+        assert!(from("192.0.2.2").is_some());
     }
 }
